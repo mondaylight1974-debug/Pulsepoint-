@@ -1,0 +1,8 @@
+{
+  "name": "PulsePilot",
+  "description": "AI-powered social media command center with Gemini strategy assistant, Telegram control center, smart reminders, content calendar, and Firebase sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

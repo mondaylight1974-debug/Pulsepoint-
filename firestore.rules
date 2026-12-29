@@ -1,0 +1,298 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidPlatform(p) {
+      return p in ['instagram', 'tiktok', 'youtube', 'x', 'linkedin', 'facebook', 'threads'];
+    }
+
+    function isValidUserProfile(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 80 &&
+        data.brandVoice is string && data.brandVoice.size() <= 500 &&
+        data.defaultTimezone is string && data.defaultTimezone.size() <= 64 &&
+        data.telegramHandle is string && data.telegramHandle.size() <= 64 &&
+        data.telegramNotifications is bool &&
+        data.dailyDigestTime is string && data.dailyDigestTime.size() <= 16 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSocialAccount(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.platform is string && isValidPlatform(data.platform) &&
+        data.handle is string && data.handle.size() >= 1 && data.handle.size() <= 100 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.status in ['connected', 'pending', 'paused'] &&
+        data.followers is int && data.followers >= 0 && data.followers <= 1000000000 &&
+        data.engagementRate is number && data.engagementRate >= 0 && data.engagementRate <= 100 &&
+        data.bestPostWindow is string && data.bestPostWindow.size() <= 64 &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPostItem(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 3000 &&
+        data.platform is string && isValidPlatform(data.platform) &&
+        data.mediaUrl is string && data.mediaUrl.size() <= 500 &&
+        data.hashtags is list && data.hashtags.size() <= 15 &&
+        (data.hashtags.size() == 0 || (data.hashtags[0] is string && data.hashtags[0].size() <= 50)) &&
+        data.status in ['draft', 'awaiting_approval', 'scheduled', 'published', 'archived'] &&
+        data.scheduledFor is string && data.scheduledFor.size() <= 64 &&
+        data.hookType is string && data.hookType.size() <= 64 &&
+        data.aiGenerated is bool &&
+        data.publishedNote is string && data.publishedNote.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReminderItem(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.message is string && data.message.size() <= 1000 &&
+        data.dueAt is string && data.dueAt.size() >= 1 && data.dueAt.size() <= 64 &&
+        data.channel in ['telegram', 'workspace', 'both'] &&
+        data.category in ['post', 'engagement', 'campaign', 'review'] &&
+        data.status in ['pending', 'sent', 'completed', 'dismissed'] &&
+        data.sentToTelegram is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationRule(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.trigger is string && data.trigger.size() >= 1 && data.trigger.size() <= 120 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 160 &&
+        data.platforms is list && data.platforms.size() >= 1 && data.platforms.size() <= 7 &&
+        data.platforms.hasOnly(['instagram', 'tiktok', 'youtube', 'x', 'linkedin', 'facebook', 'threads']) &&
+        data.enabled is bool &&
+        data.requireApproval is bool &&
+        data.runCount is int && data.runCount >= 0 && data.runCount <= 1000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.role in ['user', 'assistant'] &&
+        data.channel in ['web', 'telegram'] &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
+        data.actionSummary is string && data.actionSummary.size() <= 240 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400 &&
+        data.entityType in ['post', 'reminder', 'account', 'automation', 'telegram', 'ai', 'settings'] &&
+        data.source in ['web', 'ai', 'telegram'] &&
+        data.createdAt is timestamp;
+    }
+
+    // 1. User workspace settings (PII strictly owner-only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'displayName', 'brandName', 'brandVoice', 'defaultTimezone', 'telegramHandle', 'telegramNotifications', 'dailyDigestTime', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'displayName', 'brandName', 'brandVoice', 'defaultTimezone', 'telegramHandle', 'telegramNotifications', 'dailyDigestTime', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'brandName', 'brandVoice', 'defaultTimezone', 'telegramHandle', 'telegramNotifications', 'dailyDigestTime', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Social media accounts
+    match /socialAccounts/{accountId} {
+      allow get: if isValidId(accountId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(accountId) &&
+        isValidSocialAccount(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'platform', 'handle', 'displayName', 'status', 'followers', 'engagementRate', 'bestPostWindow', 'notes', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'platform', 'handle', 'displayName', 'status', 'followers', 'engagementRate', 'bestPostWindow', 'notes', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(accountId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidSocialAccount(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['handle', 'displayName', 'status', 'followers', 'engagementRate', 'bestPostWindow', 'notes', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(accountId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Posts, drafts, approvals, scheduled queue, published records
+    match /posts/{postId} {
+      allow get: if isValidId(postId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(postId) &&
+        isValidPostItem(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'title', 'caption', 'platform', 'mediaUrl', 'hashtags', 'status', 'scheduledFor', 'hookType', 'aiGenerated', 'publishedNote', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'title', 'caption', 'platform', 'mediaUrl', 'hashtags', 'status', 'scheduledFor', 'hookType', 'aiGenerated', 'publishedNote', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(postId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidPostItem(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().status != 'archived' &&
+        (
+          // Action 1: Edit draft / approval / scheduled content
+          (existing().status in ['draft', 'awaiting_approval', 'scheduled'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'platform', 'mediaUrl', 'hashtags', 'status', 'scheduledFor', 'hookType', 'publishedNote', 'updatedAt'])) ||
+          // Action 2: Archive a published post (content locked)
+          (existing().status == 'published' &&
+            incoming().status == 'archived' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(postId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. Smart reminders & Telegram alerts
+    match /reminders/{reminderId} {
+      allow get: if isValidId(reminderId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(reminderId) &&
+        isValidReminderItem(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'title', 'message', 'dueAt', 'channel', 'category', 'status', 'sentToTelegram', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'title', 'message', 'dueAt', 'channel', 'category', 'status', 'sentToTelegram', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(reminderId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidReminderItem(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().status != 'dismissed' &&
+        (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['title', 'message', 'dueAt', 'channel', 'category', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sentToTelegram', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(reminderId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 5. AI Automation rules
+    match /automations/{automationId} {
+      allow get: if isValidId(automationId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(automationId) &&
+        isValidAutomationRule(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'name', 'description', 'trigger', 'action', 'platforms', 'enabled', 'requireApproval', 'runCount', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'name', 'description', 'trigger', 'action', 'platforms', 'enabled', 'requireApproval', 'runCount', 'createdAt', 'updatedAt']) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(automationId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidAutomationRule(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'requireApproval', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'trigger', 'action', 'platforms', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['runCount', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(automationId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 6. AI chat messages (append-only, owner can clear)
+    match /chatMessages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(messageId) &&
+        isValidChatMessage(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'role', 'channel', 'content', 'actionSummary', 'createdAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'role', 'channel', 'content', 'actionSummary', 'createdAt']) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(messageId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 7. Immutable activity log
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        isValidActivityLog(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'action', 'summary', 'entityType', 'source', 'createdAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'action', 'summary', 'entityType', 'source', 'createdAt']) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

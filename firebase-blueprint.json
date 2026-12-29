@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private workspace settings and brand preferences for a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "brandName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "brandVoice": { "type": "string", "maxLength": 500 },
+        "defaultTimezone": { "type": "string", "maxLength": 64 },
+        "telegramHandle": { "type": "string", "maxLength": 64 },
+        "telegramNotifications": { "type": "boolean" },
+        "dailyDigestTime": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "brandName", "brandVoice", "defaultTimezone", "telegramHandle", "telegramNotifications", "dailyDigestTime", "createdAt", "updatedAt"]
+    },
+    "SocialAccount": {
+      "title": "SocialAccount",
+      "description": "Connected or tracked social media channel owned by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platform": { "type": "string", "enum": ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"] },
+        "handle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "status": { "type": "string", "enum": ["connected", "pending", "paused"] },
+        "followers": { "type": "integer" },
+        "engagementRate": { "type": "number" },
+        "bestPostWindow": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "platform", "handle", "displayName", "status", "followers", "engagementRate", "bestPostWindow", "notes", "createdAt", "updatedAt"]
+    },
+    "PostItem": {
+      "title": "PostItem",
+      "description": "Social media post draft, approval item, scheduled post, or published entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "caption": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "platform": { "type": "string", "enum": ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"] },
+        "mediaUrl": { "type": "string", "maxLength": 500 },
+        "hashtags": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "awaiting_approval", "scheduled", "published", "archived"] },
+        "scheduledFor": { "type": "string", "maxLength": 64 },
+        "hookType": { "type": "string", "maxLength": 64 },
+        "aiGenerated": { "type": "boolean" },
+        "publishedNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "caption", "platform", "mediaUrl", "hashtags", "status", "scheduledFor", "hookType", "aiGenerated", "publishedNote", "createdAt", "updatedAt"]
+    },
+    "ReminderItem": {
+      "title": "ReminderItem",
+      "description": "User reminder to post, reply, review analytics, or trigger Telegram alerts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "dueAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "channel": { "type": "string", "enum": ["telegram", "workspace", "both"] },
+        "category": { "type": "string", "enum": ["post", "engagement", "campaign", "review"] },
+        "status": { "type": "string", "enum": ["pending", "sent", "completed", "dismissed"] },
+        "sentToTelegram": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "message", "dueAt", "channel", "category", "status", "sentToTelegram", "createdAt", "updatedAt"]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "Automated AI social media workflow configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "trigger": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "platforms": { "type": "array" },
+        "enabled": { "type": "boolean" },
+        "requireApproval": { "type": "boolean" },
+        "runCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "trigger", "action", "platforms", "enabled", "requireApproval", "runCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Conversation history between the user and the AI strategist.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "channel": { "type": "string", "enum": ["web", "telegram"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "actionSummary": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "channel", "content", "actionSummary", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable workspace audit log entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "entityType": { "type": "string", "enum": ["post", "reminder", "account", "automation", "telegram", "ai", "settings"] },
+        "source": { "type": "string", "enum": ["web", "ai", "telegram"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "action", "summary", "entityType", "source", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private workspace settings owned by userId."
+    },
+    "/socialAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/SocialAccount" },
+      "description": "Managed social media channel profiles scoped to ownerId."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/PostItem" },
+      "description": "Social media drafts, approvals, scheduled items, and published history scoped to ownerId."
+    },
+    "/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/ReminderItem" },
+      "description": "Smart reminders and Telegram alert schedules scoped to ownerId."
+    },
+    "/automations/{automationId}": {
+      "schema": { "$ref": "#/entities/AutomationRule" },
+      "description": "AI automation rules scoped to ownerId."
+    },
+    "/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "AI chat history scoped to ownerId."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable activity and approval history scoped to ownerId."
+    }
+  }
+}

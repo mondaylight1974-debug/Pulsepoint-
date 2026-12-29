@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080b14"><meta name="description" content="Mr Light X system health and integration centre.">
+<title>System Centre · Mr Light X</title><link rel="stylesheet" href="/styles.css?v=monochrome-icons2">
+<style>
+.system-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:18px}
+.system-card{padding:18px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(145deg,#141f31,#0e1725);min-width:0}
+.system-card-top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.system-card h3{font:700 14px Manrope;margin:0}.system-card p{font-size:11px;color:var(--muted);line-height:1.6;margin:10px 0 0}
+.system-state{font-size:10px;border:1px solid var(--line);border-radius:30px;padding:6px 9px;white-space:nowrap}
+.system-state.ready{color:#91e5c0;border-color:#327a60;background:#15352c}.system-state.missing{color:#ffca91;border-color:#7a5932;background:#392817}
+.system-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:18px}
+.system-actions button,.system-actions a{font:600 11px 'DM Sans',sans-serif;border:1px solid #435477;border-radius:9px;padding:10px 13px;background:#17243a;color:#d6e0f2;text-decoration:none;cursor:pointer}
+.system-note{font-size:11px;color:var(--muted);line-height:1.7;padding:14px;border:1px dashed #455776;border-radius:10px;margin-top:18px}
+.system-meta{font-size:10px;color:var(--muted);margin-top:12px}
+@media(max-width:650px){.system-grid{grid-template-columns:1fr}}
+</style>
+<script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script></head>
+<body><div class="ambient ambient-a"></div><div class="ambient ambient-b"></div><div class="app-shell">
+<aside class="sidebar"><a class="brand" href="/dashboard.html"><span class="brand-mark">X</span><span><b>MR LIGHT X</b><small>INTELLIGENCE, IN MOTION</small></span></a><div class="workspace-label">WORKSPACE</div>
+<nav class="main-nav"><a href="/dashboard.html"><i data-lucide="layout-dashboard" aria-hidden="true"></i> Overview</a><a href="/assistant.html"><i data-lucide="bot" aria-hidden="true"></i> AI Assistant</a><a href="/clients.html"><i data-lucide="users-round" aria-hidden="true"></i> Client Finder</a><a href="/jobs.html"><i data-lucide="briefcase-business" aria-hidden="true"></i> Job Finder</a><a href="/email.html"><i data-lucide="mail" aria-hidden="true"></i> Email Centre</a><a href="/social.html"><i data-lucide="share-2" aria-hidden="true"></i> Social Studio</a><a href="/approvals.html"><i data-lucide="clipboard-check" aria-hidden="true"></i> Approvals</a><a href="/activity.html"><i data-lucide="history" aria-hidden="true"></i> Activity Log</a><a href="/telegram.html"><i data-lucide="send" aria-hidden="true"></i> Telegram</a><a class="active" href="/system.html"><i data-lucide="settings-2" aria-hidden="true"></i> System Centre</a></nav>
+<div class="sidebar-bottom"><div class="secure-badge"><span class="pulse-dot"></span><div><b>Private workspace</b><small>Account security enabled</small></div></div><button id="sign-out" class="sidebar-help" type="button">Sign out ↗</button></div></aside>
+<main class="main-area"><header class="topbar"><div class="mobile-brand"><span class="brand-mark">X</span><b>MR LIGHT X</b></div><div class="breadcrumb"><span>Workspace</span><i>/</i><b>System Centre</b></div><div class="top-actions"><span class="top-login" id="signed-in-label">Your account</span></div></header>
+<div class="page-content"><section class="page-intro"><span class="eyebrow">PLATFORM VERSION 2.0</span><h2>System Centre.</h2><p>Run private, read-only checks against the database, Gemini AI and Telegram. These checks do not send messages or change connected accounts.</p></section>
+<section class="panel" style="padding:22px;margin-top:18px"><div class="system-card-top"><div><span class="eyebrow">LIVE SERVICE DIAGNOSTICS</span><h2 style="margin:8px 0 0">Core system health</h2></div><span id="overall-state" class="system-state">Checking…</span></div>
+<div id="system-grid" class="system-grid" aria-live="polite"><article class="system-card"><p>Checking your system configuration…</p></article></div>
+<div class="system-actions"><button id="system-refresh" type="button">Run live checks ↻</button><a href="/telegram.html">Telegram setup →</a><a href="/social.html">Social Studio →</a></div><p id="system-updated" class="system-meta" role="status">Waiting for first check…</p></section>
+<div class="system-note"><b>Security note:</b> This screen never displays API keys, tokens, passwords or private account identifiers. Live checks only confirm that services respond; they do not prove every workflow is fully operational. No messages are sent and no social accounts are changed.</div>
+<footer>MR LIGHT X <span>·</span> INTELLIGENCE, IN MOTION</footer></div></main></div>
+<script type="module" src="/app.js?v=system2"></script><script type="module" src="/system.js?v=system2"></script>
+<style>.main-nav [data-lucide]{width:17px;height:17px;stroke-width:1.8;flex:none}</style><style>.main-nav [data-lucide]{width:17px;height:17px;stroke-width:1.8;flex:none}</style><script id="lucide-refresh">window.addEventListener("DOMContentLoaded",function(){if(window.lucide&&typeof window.lucide.createIcons==="function"){window.lucide.createIcons({attrs:{"stroke-width":1.8}});}});</script></body></html>

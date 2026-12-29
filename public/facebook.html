@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#080b14"><title>Connect Facebook · Mr Light X</title><link rel="stylesheet" href="/styles.css"></head>
+<body><main style="max-width:760px;margin:8vh auto;padding:24px;color:#eef2ff"><a href="/social.html" style="color:#a8b8ff;text-decoration:none">← Back to Social Studio</a><section class="panel social-panel" style="margin-top:24px"><span class="eyebrow">MR LIGHT X · SOCIAL CONNECTION</span><h1>Connect Facebook Page</h1><p>Your SmartWebDev Facebook Page is connected to Windsor.ai. This page checks whether Mr Light X has secure Meta API authorisation for your Facebook Page and linked Instagram Professional account. The Windsor connection is a separate analytics/action connection.</p><div id="facebook-status" role="status" style="margin:22px 0;padding:14px;border:1px solid rgba(255,255,255,.14);border-radius:12px">Checking connection status…</div><a href="/api/social/meta/connect" class="primary-button">Connect Facebook & Instagram <span>→</span></a><button id="facebook-connect" class="secondary-button" type="button">Refresh connection status</button><p style="margin-top:18px;font-size:13px;opacity:.75">Publishing is handled by Windsor.ai from the Mr Light X server. API keys must be stored as Cloudflare Production secrets, never in browser code, GitHub files, or Telegram messages.</p></section></main>
+<script>
+const statusEl=document.getElementById("facebook-status");
+const button=document.getElementById("facebook-connect");
+async function refresh(){
+ button.disabled=true;
+ statusEl.textContent="Checking Windsor.ai and SmartWebDev Page access…";
+ try{
+  const response=await fetch("/api/social/windsor/status",{cache:"no-store"});
+  const data=await response.json();
+  if(data.connected){
+   statusEl.textContent="Connected and verified: "+data.pageName+". Mr Light X can prepare posts and request your approval before publishing.";
+  }else if(!data.configured){
+   statusEl.textContent="The Page is connected in ChatGPT's Windsor.ai connector, but Mr Light X still needs its WINDSOR_API_KEY Production secret.";
+  }else{
+   statusEl.textContent=data.message||"The SmartWebDev Page could not be verified for Mr Light X.";
+  }
+ }catch(error){
+  statusEl.textContent="Could not check the connection. Please refresh and try again.";
+ }finally{
+  button.disabled=false;
+ }
+}
+button.addEventListener("click",refresh);
+refresh();
+</script></body></html>
