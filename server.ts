@@ -23,6 +23,24 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+// Audio transcription (gemini-3.5-transcribe) requires v1beta (SDK 3.0+ defaults to v1).
+let cachedAudioAi: GoogleGenAI | null = null;
+let cachedAudioAiKey = "";
+
+function getAudioGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  if (!cachedAudioAi || cachedAudioAiKey !== apiKey) {
+    cachedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+    cachedAudioAiKey = apiKey;
+  }
+  return cachedAudioAi;
+}
+
 // Keep a bounded recent Telegram event log in server memory so the dashboard can show live webhook sync.
 interface TelegramEvent {
   id: string;
@@ -62,6 +80,177 @@ interface TelegramMediaItem {
 
 const telegramMediaInbox: TelegramMediaItem[] = [];
 const TELEGRAM_MEDIA_LIMIT = 24;
+
+interface TelegramScheduledJob {
+  id: string;
+  kind: "post" | "reminder";
+  chatId: string;
+  title: string;
+  caption: string;
+  targetPlatforms: string[];
+  fileId?: string;
+  mediaType?: "photo" | "video";
+  mediaUrl?: string;
+  scheduledFor: string;
+  status: "pending" | "running" | "done" | "failed" | "cancelled";
+  createdAt: string;
+  executedAt?: string;
+  summary?: string;
+}
+
+const TELEGRAM_SCHEDULE_FILE = path.join(__dirname, ".data", "telegram_schedule.json");
+const TELEGRAM_SCHEDULE_LIMIT = 50;
+const telegramScheduledJobs: TelegramScheduledJob[] = [];
+let telegramSchedulerBusy = false;
+
+function saveTelegramSchedule() {
+  try {
+    const dir = path.dirname(TELEGRAM_SCHEDULE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const tmp = `${TELEGRAM_SCHEDULE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(telegramScheduledJobs, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, TELEGRAM_SCHEDULE_FILE);
+  } catch (err) {
+    console.warn("[telegram schedule save]", err instanceof Error ? err.message : err);
+  }
+}
+
+function loadTelegramSchedule() {
+  try {
+    if (!fs.existsSync(TELEGRAM_SCHEDULE_FILE)) return;
+    const raw = fs.readFileSync(TELEGRAM_SCHEDULE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return;
+    let mutated = false;
+    for (const item of parsed.slice(0, TELEGRAM_SCHEDULE_LIMIT)) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Partial<TelegramScheduledJob>;
+      if (
+        typeof obj.id !== "string" ||
+        (obj.kind !== "post" && obj.kind !== "reminder") ||
+        typeof obj.chatId !== "string" ||
+        typeof obj.scheduledFor !== "string" ||
+        !Number.isFinite(Date.parse(obj.scheduledFor))
+      ) {
+        continue;
+      }
+      let status: TelegramScheduledJob["status"] =
+        obj.status === "pending" ||
+        obj.status === "running" ||
+        obj.status === "done" ||
+        obj.status === "failed" ||
+        obj.status === "cancelled"
+          ? obj.status
+          : "failed";
+      let summary = typeof obj.summary === "string" ? obj.summary.slice(0, 500) : undefined;
+      if (status === "running") {
+        // Avoid accidental duplicate posts if the server restarted mid-execution
+        status = "failed";
+        summary = "Server restarted while this job was running — resend to retry.";
+        mutated = true;
+      }
+      telegramScheduledJobs.push({
+        id: obj.id.slice(0, 40),
+        kind: obj.kind,
+        chatId: obj.chatId.slice(0, 64),
+        title: typeof obj.title === "string" ? obj.title.slice(0, 200) : "Scheduled item",
+        caption: typeof obj.caption === "string" ? obj.caption.slice(0, 3000) : "",
+        targetPlatforms: Array.isArray(obj.targetPlatforms)
+          ? obj.targetPlatforms
+              .filter((p): p is string => typeof p === "string")
+              .slice(0, 7)
+          : [],
+        fileId:
+          typeof obj.fileId === "string" && /^[a-zA-Z0-9_\-]{8,200}$/.test(obj.fileId)
+            ? obj.fileId
+            : undefined,
+        mediaType: obj.mediaType === "photo" || obj.mediaType === "video" ? obj.mediaType : undefined,
+        mediaUrl: typeof obj.mediaUrl === "string" && obj.mediaUrl.startsWith("https://") ? obj.mediaUrl.slice(0, 1000) : undefined,
+        scheduledFor: obj.scheduledFor,
+        status,
+        createdAt: typeof obj.createdAt === "string" ? obj.createdAt : new Date().toISOString(),
+        executedAt: typeof obj.executedAt === "string" ? obj.executedAt : undefined,
+        summary,
+      });
+    }
+    if (mutated) saveTelegramSchedule();
+  } catch (err) {
+    console.warn("[telegram schedule load]", err instanceof Error ? err.message : err);
+  }
+}
+
+function enqueueTelegramJob(job: Omit<TelegramScheduledJob, "id" | "status" | "createdAt">): TelegramScheduledJob {
+  const entry: TelegramScheduledJob = {
+    ...job,
+    id: crypto.randomBytes(4).toString("hex"),
+    status: "pending",
+    createdAt: new Date().toISOString(),
+  };
+  telegramScheduledJobs.unshift(entry);
+  if (telegramScheduledJobs.length > TELEGRAM_SCHEDULE_LIMIT) {
+    // Prefer pruning oldest completed/cancelled/failed entries first
+    for (let i = telegramScheduledJobs.length - 1; i >= 0 && telegramScheduledJobs.length > TELEGRAM_SCHEDULE_LIMIT; i--) {
+      if (telegramScheduledJobs[i].status !== "pending" && telegramScheduledJobs[i].status !== "running") {
+        telegramScheduledJobs.splice(i, 1);
+      }
+    }
+    if (telegramScheduledJobs.length > TELEGRAM_SCHEDULE_LIMIT) {
+      telegramScheduledJobs.length = TELEGRAM_SCHEDULE_LIMIT;
+    }
+  }
+  saveTelegramSchedule();
+  return entry;
+}
+
+function parseFutureScheduleIso(raw?: string): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const now = Date.now();
+  const maxAhead = 90 * 24 * 60 * 60 * 1000; // 90 days
+  if (ms < now + 20_000 || ms > now + maxAhead) return null;
+  return new Date(ms).toISOString();
+}
+
+function formatScheduleTimeUtc(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return iso;
+  return (
+    d.toLocaleString("en-US", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+      timeZone: "UTC",
+    }) + " UTC"
+  );
+}
+
+function sanitizeTelegramJobPublic(job: TelegramScheduledJob) {
+  return {
+    id: job.id,
+    kind: job.kind,
+    title: job.title,
+    caption: job.caption,
+    targetPlatforms: job.targetPlatforms,
+    mediaType: job.mediaType || null,
+    scheduledFor: job.scheduledFor,
+    status: job.status,
+    createdAt: job.createdAt,
+    executedAt: job.executedAt || null,
+    summary: job.summary || null,
+  };
+}
 
 function recordTelegramEvent(event: Omit<TelegramEvent, "id" | "timestamp">) {
   telegramEvents.unshift({
@@ -988,20 +1177,155 @@ async function downloadTelegramMedia(
   };
 }
 
+interface ResolvedFacebookPage {
+  ok: boolean;
+  pageId: string;
+  pageToken: string;
+  configuredToken: string;
+  pageName?: string;
+  username?: string;
+  fanCount?: number;
+  link?: string;
+  autoResolved?: boolean;
+  error?: string;
+  errorCode?: number;
+}
+
+function redactSecrets(s: string, secrets: string[]): string {
+  let out = s;
+  for (const sec of secrets) {
+    if (sec) out = out.split(sec).join("[redacted]");
+  }
+  return out;
+}
+
+async function resolveFacebookPageCredentials(): Promise<ResolvedFacebookPage | null> {
+  const configuredToken = process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
+  const configuredPageId = process.env["META_PAGE_ID"]?.trim() || "";
+  if (!configuredToken || !configuredPageId) return null;
+
+  const pageRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(configuredPageId)}?fields=id,name,username,fan_count,link&access_token=${encodeURIComponent(configuredToken)}`
+  );
+  const pageData = (await pageRes.json().catch(() => ({}))) as {
+    id?: string;
+    name?: string;
+    username?: string;
+    fan_count?: number;
+    link?: string;
+    error?: { message?: string; code?: number };
+  };
+
+  if (pageRes.ok && pageData.id) {
+    return {
+      ok: true,
+      pageId: pageData.id,
+      pageToken: configuredToken,
+      configuredToken,
+      pageName: pageData.name || "",
+      username: pageData.username || "",
+      fanCount: typeof pageData.fan_count === "number" ? pageData.fan_count : undefined,
+      link: pageData.link || "",
+      autoResolved: false,
+    };
+  }
+
+  // Error 100 ("nonexisting field (username)") usually means the token is a User Access Token
+  // or META_PAGE_ID points to a personal profile instead of a Page.
+  if (pageData.error?.code === 100) {
+    // 1. Try exchanging User token -> real Page token via /me/accounts
+    const acctRes = await fetch(
+      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,category&access_token=${encodeURIComponent(configuredToken)}`
+    );
+    const acctJson = (await acctRes.json().catch(() => ({}))) as {
+      data?: { id?: string; name?: string; access_token?: string }[];
+    };
+    const pages = Array.isArray(acctJson.data)
+      ? acctJson.data.filter((p) => p?.id && p?.access_token)
+      : [];
+    if (pages.length > 0) {
+      const matched = pages.find((p) => p.id === configuredPageId) || pages[0];
+      return {
+        ok: true,
+        pageId: matched.id!,
+        pageToken: matched.access_token!,
+        configuredToken,
+        pageName: matched.name || "",
+        autoResolved: true,
+      };
+    }
+
+    // 2. Fallback check: valid Page node without vanity username field
+    const basicRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(configuredPageId)}?fields=id,name&access_token=${encodeURIComponent(configuredToken)}`
+    );
+    const basicJson = (await basicRes.json().catch(() => ({}))) as {
+      id?: string;
+      name?: string;
+    };
+    if (basicRes.ok && basicJson.id) {
+      // Check whether /me matches this id (which indicates a personal profile, not a Page)
+      const meRes = await fetch(
+        `https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(configuredToken)}`
+      );
+      const meJson = (await meRes.json().catch(() => ({}))) as { id?: string; name?: string };
+      if (meRes.ok && meJson.id === basicJson.id && /nonexisting field \(username\)/i.test(pageData.error?.message || "")) {
+        return {
+          ok: false,
+          pageId: configuredPageId,
+          pageToken: configuredToken,
+          configuredToken,
+          pageName: meJson.name || basicJson.name || "",
+          errorCode: 100,
+          error: `That token belongs to personal profile "${meJson.name || basicJson.name || basicJson.id}" — no Facebook Page was found in /me/accounts. Grant pages_show_list + pages_manage_posts and select a Facebook Page (or link Facebook Organic in Windsor.ai).`,
+        };
+      }
+      return {
+        ok: true,
+        pageId: basicJson.id,
+        pageToken: configuredToken,
+        configuredToken,
+        pageName: basicJson.name || "",
+        autoResolved: false,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    pageId: configuredPageId,
+    pageToken: configuredToken,
+    configuredToken,
+    errorCode: pageData.error?.code,
+    error: redactSecrets(
+      cleanText(pageData.error?.message || `Facebook API error (HTTP ${pageRes.status})`, 260),
+      [configuredToken]
+    ),
+  };
+}
+
 async function publishToFacebook(input: {
   caption: string;
   fileId?: string;
   mediaType?: "photo" | "video";
 }): Promise<PublishResult> {
-  const pageToken = process.env.META_PAGE_ACCESS_TOKEN?.trim();
-  const pageId = process.env.META_PAGE_ID?.trim();
-  if (!pageToken || !pageId) {
+  const resolved = await resolveFacebookPageCredentials();
+  if (!resolved) {
     return {
       platform: "facebook",
       published: false,
       note: "Not posted — add META_PAGE_ACCESS_TOKEN and META_PAGE_ID in Settings > Secrets.",
     };
   }
+  if (!resolved.ok) {
+    return {
+      platform: "facebook",
+      published: false,
+      note: resolved.error || "Facebook credentials could not be verified.",
+    };
+  }
+  const pageToken = resolved.pageToken;
+  const pageId = resolved.pageId;
 
   try {
     if (input.fileId && input.mediaType === "photo") {
@@ -2007,25 +2331,67 @@ async function publishToPlatform(input: {
   };
 }
 
+const PLATFORM_DISPLAY_LABELS: Record<string, string> = {
+  x: "X",
+  facebook: "Facebook",
+  instagram: "Instagram",
+  tiktok: "TikTok",
+  youtube: "YouTube",
+  linkedin: "LinkedIn",
+  threads: "Threads",
+};
+
+function formatPlatformLabel(platform: string): string {
+  return PLATFORM_DISPLAY_LABELS[platform] || platform;
+}
+
 function formatPublishReceiptLines(results: PublishResult[]): string {
-  const labels: Record<string, string> = {
-    x: "X",
-    facebook: "Facebook",
-    instagram: "Instagram",
-    tiktok: "TikTok",
-    youtube: "YouTube",
-    linkedin: "LinkedIn",
-    threads: "Threads",
-  };
   return results
     .map((r) => {
-      const label = labels[r.platform] || r.platform;
+      const label = formatPlatformLabel(r.platform);
       if (r.published) {
-        return `- ${label}: Published live${r.externalId ? ` (ID: ${r.externalId})` : ""} — ${r.note}`;
+        return `- ${label}: Posted live${r.externalId ? ` (ID: ${r.externalId})` : ""} — ${r.note}`;
       }
-      return `- ${label}: ${r.note}`;
+      return `- ${label}: Not posted — ${r.note}`;
     })
     .join("\n");
+}
+
+function formatTelegramPublishFeedback(input: {
+  mediaType?: "photo" | "video";
+  title?: string;
+  caption?: string;
+  results: PublishResult[];
+  scheduledFor?: string;
+  jobId?: string;
+}): string {
+  const succeeded = input.results.filter((r) => r.published).length;
+  const total = input.results.length;
+  const kindLabel =
+    input.mediaType === "video"
+      ? "Video post"
+      : input.mediaType === "photo"
+      ? "Photo post"
+      : "Text post";
+  const previewRaw = (input.caption || input.title || "").replace(/\s+/g, " ").trim();
+  const preview =
+    previewRaw.length > 140 ? `${previewRaw.slice(0, 137)}...` : previewRaw || "(no caption)";
+  const header = input.scheduledFor
+    ? `Scheduled ${kindLabel} report${input.jobId ? ` (#${input.jobId})` : ""}`
+    : `Post feedback — ${kindLabel}`;
+  const summaryLine =
+    succeeded === 0
+      ? `Result: 0 of ${total} platform(s) posted.`
+      : `Result: Posted to ${succeeded} of ${total} platform(s).`;
+
+  return [
+    header,
+    `What was posted: "${preview}"`,
+    summaryLine,
+    "",
+    "Platform details:",
+    formatPublishReceiptLines(input.results),
+  ].join("\n");
 }
 
 const app = express();
@@ -2621,12 +2987,12 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
 // 1d. Facebook Page Live Read-Only Health Check (never posts, never leaks token)
 // ---------------------------------------------------------------------------
 app.get("/api/facebook/status", async (_req, res) => {
-  const pageToken = process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
-  const pageId = process.env["META_PAGE_ID"]?.trim() || "";
-  if (!pageToken || !pageId) {
+  const configuredToken = process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
+  const configuredPageId = process.env["META_PAGE_ID"]?.trim() || "";
+  if (!configuredToken || !configuredPageId) {
     const missing: string[] = [];
-    if (!pageToken) missing.push("META_PAGE_ACCESS_TOKEN");
-    if (!pageId) missing.push("META_PAGE_ID");
+    if (!configuredToken) missing.push("META_PAGE_ACCESS_TOKEN");
+    if (!configuredPageId) missing.push("META_PAGE_ID");
     return res.json({
       configured: false,
       connected: false,
@@ -2635,32 +3001,22 @@ app.get("/api/facebook/status", async (_req, res) => {
     });
   }
 
-  const redactToken = (s: string) => (pageToken ? s.split(pageToken).join("[redacted]") : s);
-
   try {
-    const pageRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}?fields=id,name,username,fan_count,link&access_token=${encodeURIComponent(pageToken)}`
-    );
-    const pageData = (await pageRes.json().catch(() => ({}))) as {
-      id?: string;
-      name?: string;
-      username?: string;
-      fan_count?: number;
-      link?: string;
-      error?: { message?: string; code?: number; error_subcode?: number; type?: string };
-    };
-
-    if (!pageRes.ok || !pageData.id) {
+    const resolved = await resolveFacebookPageCredentials();
+    if (!resolved || !resolved.ok) {
       return res.json({
         configured: true,
         connected: false,
-        pageId,
-        error: redactToken(
-          cleanText(pageData.error?.message || `Facebook API error (HTTP ${pageRes.status})`, 260)
-        ),
-        errorCode: pageData.error?.code,
+        pageId: resolved?.pageId || configuredPageId,
+        pageName: resolved?.pageName || undefined,
+        error: resolved?.error || "Could not verify Facebook Page credentials.",
+        errorCode: resolved?.errorCode,
       });
     }
+
+    const pageId = resolved.pageId;
+    const pageToken = resolved.pageToken;
+    const redactToken = (s: string) => redactSecrets(s, [configuredToken, pageToken]);
 
     // Check read-only post list access AND granted permissions when available
     let canReadPosts = false;
@@ -2705,11 +3061,12 @@ app.get("/api/facebook/status", async (_req, res) => {
         return res.json({
           configured: true,
           connected: Boolean(debugJson.data.is_valid !== false),
-          pageId: pageData.id,
-          pageName: pageData.name || "",
-          username: pageData.username || "",
-          fanCount: typeof pageData.fan_count === "number" ? pageData.fan_count : undefined,
-          link: pageData.link || "",
+          pageId: resolved.pageId,
+          pageName: resolved.pageName || "",
+          username: resolved.username || "",
+          fanCount: resolved.fanCount,
+          link: resolved.link || "",
+          autoResolved: Boolean(resolved.autoResolved),
           tokenType: debugJson.data.type || "",
           expiresAt:
             typeof debugJson.data.expires_at === "number" && debugJson.data.expires_at > 0
@@ -2730,11 +3087,12 @@ app.get("/api/facebook/status", async (_req, res) => {
     return res.json({
       configured: true,
       connected: true,
-      pageId: pageData.id,
-      pageName: pageData.name || "",
-      username: pageData.username || "",
-      fanCount: typeof pageData.fan_count === "number" ? pageData.fan_count : undefined,
-      link: pageData.link || "",
+      pageId: resolved.pageId,
+      pageName: resolved.pageName || "",
+      username: resolved.username || "",
+      fanCount: resolved.fanCount,
+      link: resolved.link || "",
+      autoResolved: Boolean(resolved.autoResolved),
       canReadPosts,
       postsCheckError: postsCheckError || undefined,
       publishReady: canReadPosts,
@@ -2743,8 +3101,11 @@ app.get("/api/facebook/status", async (_req, res) => {
     return res.status(502).json({
       configured: true,
       connected: false,
-      pageId,
-      error: redactToken(err instanceof Error ? err.message : "Could not reach Facebook Graph API."),
+      pageId: configuredPageId,
+      error: redactSecrets(
+        err instanceof Error ? err.message : "Could not reach Facebook Graph API.",
+        [configuredToken]
+      ),
     });
   }
 });
@@ -3001,7 +3362,230 @@ interface TelegramUpdatePayload {
     caption?: string;
     photo?: { file_id: string; width?: number; height?: number }[];
     video?: { file_id: string; mime_type?: string };
+    document?: { file_id: string; mime_type?: string; file_name?: string };
+    voice?: { file_id: string; mime_type?: string; duration?: number };
+    audio?: { file_id: string; mime_type?: string; duration?: number; file_name?: string };
   };
+}
+
+const MAX_VOICE_BYTES = 10 * 1024 * 1024;
+
+function normalizeAudioMimeType(rawMime?: string, filename?: string): string {
+  const mime = (rawMime || "").toLowerCase().split(";")[0].trim();
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return "audio/mp3";
+  if (mime === "audio/mp4" || mime === "audio/x-m4a" || mime === "audio/m4a" || mime === "audio/aac") {
+    return "audio/mp4";
+  }
+  if (mime === "audio/wav" || mime === "audio/x-wav" || mime === "audio/wave") return "audio/wav";
+  if (mime === "audio/webm") return "audio/webm";
+  if (mime === "audio/ogg" || mime === "audio/opus") return "audio/ogg";
+  if (mime === "audio/flac") return "audio/flac";
+  const ext = path.extname(filename || "").toLowerCase();
+  if (ext === ".mp3") return "audio/mp3";
+  if (ext === ".m4a" || ext === ".mp4" || ext === ".aac") return "audio/mp4";
+  if (ext === ".wav") return "audio/wav";
+  if (ext === ".webm") return "audio/webm";
+  if (ext === ".flac") return "audio/flac";
+  return "audio/ogg";
+}
+
+async function transcribeTelegramVoice(
+  fileId: string,
+  mimeHint?: string
+): Promise<{ text: string; error?: string }> {
+  const audioAi = getAudioGeminiClient();
+  if (!audioAi) {
+    return {
+      text: "",
+      error: "Voice note transcription needs GEMINI_API_KEY configured in Settings > Secrets.",
+    };
+  }
+  if (!TELEGRAM_FILE_ID_RE.test(fileId)) {
+    return { text: "", error: "Invalid Telegram voice note file ID." };
+  }
+  try {
+    const media = await downloadTelegramMedia(fileId);
+    if (!media) {
+      return { text: "", error: "Could not download the voice note from Telegram." };
+    }
+    if (media.buffer.byteLength > MAX_VOICE_BYTES) {
+      return {
+        text: "",
+        error: "Voice note is too large (please keep voice notes under 10 MB).",
+      };
+    }
+    const mimeType = normalizeAudioMimeType(mimeHint || media.mimeType, media.filename);
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.5-transcribe",
+      input: [
+        {
+          type: "audio",
+          data: media.buffer.toString("base64"),
+          mime_type: mimeType,
+        },
+        {
+          type: "text",
+          text: "Transcribe this English voice note verbatim. Return only the spoken words with clean punctuation and no extra commentary.",
+        },
+      ],
+      store: false,
+    });
+    const transcript = cleanText(interaction.output_text || "", 3000);
+    if (!transcript) {
+      return {
+        text: "",
+        error: "I couldn't hear clear English speech in that voice note. Please try recording again or send a text message.",
+      };
+    }
+    return { text: transcript };
+  } catch (err) {
+    console.warn("[telegram voice transcribe]", err instanceof Error ? err.message : err);
+    return {
+      text: "",
+      error: "Sorry, I couldn't transcribe that voice note right now. Please try again or type your instruction.",
+    };
+  }
+}
+
+function wantsAudioReply(raw: string): boolean {
+  return /\b(reply (in|with) (audio|voice)|send (me )?(a )?(voice|audio)( note| reply| message)?|voice reply|audio reply|speak (it|this|to me)|read (it|this) (out|aloud)|in audio|by voice)\b/i.test(
+    raw
+  );
+}
+
+function cleanTextForSpeech(raw: string): string {
+  const cleaned = raw
+    .replace(/https?:\/\/[^\s]+/gi, "")
+    .replace(/\(ID:\s*[^)]+\)/gi, "")
+    .replace(/#[a-f0-9]{6,10}\b/gi, "")
+    .replace(/^Heard your voice note:\s*"[^"]*"\s*/i, "")
+    .replace(/[`*_~]/g, "")
+    .replace(/\n+/g, ". ")
+    .replace(/\s*\.\s*\.\s*/g, ". ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= 450) return cleaned;
+  const slice = cleaned.slice(0, 447);
+  const lastStop = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf(" "));
+  return (lastStop > 200 ? slice.slice(0, lastStop) : slice).trim() + ".";
+}
+
+async function synthesizeTelegramAudio(spokenText: string): Promise<Buffer | null> {
+  const audioAi = getAudioGeminiClient();
+  if (!audioAi) return null;
+  const script = cleanTextForSpeech(spokenText);
+  if (!script) return null;
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.8-flash-lite-tts",
+      input: [
+        {
+          type: "text",
+          text: script,
+          annotations: [
+            {
+              type: "speech_metadata",
+              style: "Warm, clear, friendly personal assistant speaking in English",
+            },
+          ],
+        },
+      ],
+      response_format: { type: "audio" },
+      generation_config: {
+        speech_config: [
+          {
+            language: "en-US",
+            voice: "Kore",
+          },
+        ],
+      },
+      store: false,
+    });
+    const audioData = interaction.output_audio?.data;
+    if (!audioData) return null;
+    return Buffer.from(audioData, "base64");
+  } catch (err) {
+    console.warn("[telegram tts]", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+async function sendTelegramAudio(chatId: string, wavBuffer: Buffer, caption?: string): Promise<boolean> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token || !chatId || wavBuffer.byteLength === 0) return false;
+  try {
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("audio", new Blob([new Uint8Array(wavBuffer)], { type: "audio/wav" }), "pulsepilot-reply.wav");
+    form.append("title", "PulsePilot Reply");
+    form.append("performer", "PulsePilot");
+    if (caption) {
+      form.append("caption", caption.slice(0, 200));
+    }
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendAudio`, {
+      method: "POST",
+      body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || !data.ok) {
+      console.warn("[telegram sendAudio]", data.description || `HTTP ${res.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn("[telegram sendAudio]", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+function extractPlatformsFromText(raw: string): string[] {
+  const lower = raw.toLowerCase();
+  if (
+    /\b(all|everywhere|every platform|all platforms|all social|my social media|all accounts|all channels)\b/.test(
+      lower
+    )
+  ) {
+    return ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"];
+  }
+  const found: string[] = [];
+  if (/\b(facebook|fb)\b/.test(lower)) found.push("facebook");
+  if (/\b(youtube|yt|shorts?)\b/.test(lower)) found.push("youtube");
+  if (/\bthreads?\b/.test(lower)) found.push("threads");
+  if (/\btiktok\b/.test(lower)) found.push("tiktok");
+  if (/\b(instagram|ig|insta)\b/.test(lower)) found.push("instagram");
+  if (/\b(twitter|x\.com|\bon x\b|\bto x\b|\band x\b|,\s*x\b|\bx\s*,)\b/.test(lower)) {
+    found.push("x");
+  }
+  if (/\blinkedin\b/.test(lower)) found.push("linkedin");
+  return found;
+}
+
+function hasExplicitHoldOrEdit(raw: string): boolean {
+  return /\b(don'?t post|do not post|save only|draft only|hold it|keep in draft|wait to post|just edit|only edit)\b/i.test(
+    raw
+  );
+}
+
+function hasDirectPostInstruction(raw: string): boolean {
+  if (!raw.trim() || hasExplicitHoldOrEdit(raw)) return false;
+  return (
+    /\b(post|publish|upload|share|drop|go live|put this|put it|send this|send it|blast|push live|caption\s*:)\b/i.test(
+      raw
+    ) || extractPlatformsFromText(raw).length > 0
+  );
+}
+
+function isGenericFollowUpPhrase(raw: string): boolean {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return true;
+  if (cleaned.length <= 45 && /^(post|publish|upload|share|send|go ahead|yes|ok|okay|do it|what about|also|now)\b/.test(cleaned)) {
+    return !/\bcaption\s*:/i.test(raw);
+  }
+  return false;
 }
 
 let pollingActive = false;
@@ -3049,10 +3633,16 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
   const photos = Array.isArray(msg?.photo) ? msg.photo : [];
   const largestPhoto = photos.length ? photos[photos.length - 1] : null;
   const video = msg?.video || null;
-  const text = cleanText(msg?.text || msg?.caption || "", 3000);
+  const docMime = (msg?.document?.mime_type || "").toLowerCase();
+  const docPhoto = !largestPhoto && msg?.document?.file_id && docMime.startsWith("image/") ? msg.document : null;
+  const docVideo = !video && msg?.document?.file_id && docMime.startsWith("video/") ? msg.document : null;
+  const incomingPhoto = largestPhoto || docPhoto;
+  const incomingVideo = video || docVideo;
+  const incomingVoice = msg?.voice || msg?.audio || null;
+  let text = cleanText(msg?.text || msg?.caption || "", 3000);
   const sender = msg?.from?.username || msg?.from?.first_name || "Telegram";
 
-  if (!chatId || (!text && !largestPhoto && !video)) return;
+  if (!chatId || (!text && !incomingPhoto && !incomingVideo && !incomingVoice)) return;
 
   recordDetectedChatId(chatId, sender);
 
@@ -3092,14 +3682,45 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
     return;
   }
 
-  const hasMedia = Boolean(largestPhoto || video);
-  const mediaLabel = largestPhoto ? "[Photo] " : video ? "[Video] " : "";
+  let voiceTranscript = "";
+  if (incomingVoice) {
+    const transcribed = await transcribeTelegramVoice(
+      incomingVoice.file_id,
+      incomingVoice.mime_type
+    );
+    if (transcribed.error || !transcribed.text) {
+      const errMsg =
+        transcribed.error ||
+        "I couldn't understand that voice note. Please try again or send a text message.";
+      recordTelegramEvent({
+        direction: "in",
+        sender,
+        text: "[Voice note] Could not transcribe",
+        status: "Voice failed",
+      });
+      if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+        await telegramApi("sendMessage", { chat_id: chatId, text: errMsg }).catch(() => {});
+      }
+      return;
+    }
+    voiceTranscript = transcribed.text;
+    text = text ? `${text}\n${voiceTranscript}` : voiceTranscript;
+  }
+
+  const hasMedia = Boolean(incomingPhoto || incomingVideo);
+  const mediaLabel = incomingPhoto
+    ? "[Photo] "
+    : incomingVideo
+    ? "[Video] "
+    : incomingVoice
+    ? "[Voice] "
+    : "";
 
   recordTelegramEvent({
     direction: "in",
     sender,
     text: `${mediaLabel}${text || "(media uploaded)"}`.slice(0, 240),
-    status: hasMedia ? "Media received" : "Received",
+    status: incomingVoice ? "Voice transcribed" : hasMedia ? "Media received" : "Received",
   });
 
   recordTelegramChatTurn("user", `${mediaLabel}${text || "(media uploaded)"}`);
@@ -3111,15 +3732,70 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
     reply = [
       "PulsePilot Telegram Control Center",
       "",
-      "You can talk to me in plain English or send any photo/video!",
-      "- Send a photo or video + 'post this on my Facebook' or 'post this on X'",
-      "- Say 'post it' or 'make this brighter and warmer'",
+      "You can talk to me in plain English, send voice notes, or send any photo/video!",
+      "- Post now: Send a photo or video + 'post this on Facebook and Threads'",
+      "- Voice note: Hold the mic button and speak your English instruction (e.g. 'post that video on YouTube and Threads')",
+      "- Schedule a post: Send a video + 'post this tomorrow at 6pm UTC on YouTube and TikTok'",
+      "- Set a reminder: 'Remind me in 2 hours to film a reel'",
+      "- /scheduled — View upcoming scheduled posts & reminders",
+      "- /cancel <id> — Cancel a scheduled post or reminder",
       "- /status — Check connected AI, social channels & Cloudflare",
-      "- /post <idea> — Draft a post with captions & hashtags",
-      "- /remind <task> — Schedule a reminder note",
     ].join("\n");
+  } else if (!hasMedia && (lower === "/scheduled" || lower === "/reminders")) {
+    const pending = telegramScheduledJobs.filter(
+      (j) => j.status === "pending" && j.chatId === chatId
+    );
+    if (!pending.length) {
+      reply = [
+        "No upcoming scheduled posts or reminders.",
+        "",
+        "To schedule one, send a photo/video or message with a date or time, for example:",
+        '- "Post this video tomorrow at 6pm UTC on Threads and YouTube"',
+        '- "Remind me in 2 hours to record a new video"',
+      ].join("\n");
+    } else {
+      const lines = pending
+        .slice(0, 15)
+        .sort((a, b) => Date.parse(a.scheduledFor) - Date.parse(b.scheduledFor))
+        .map((j) => {
+          const what =
+            j.kind === "reminder"
+              ? "Reminder"
+              : `Scheduled ${j.mediaType || "text"} post (${j.targetPlatforms.map(formatPlatformLabel).join(", ")})`;
+          const preview = j.caption.replace(/\s+/g, " ").trim().slice(0, 60);
+          return `- #${j.id} | ${what}\n  When: ${formatScheduleTimeUtc(j.scheduledFor)}\n  Text: "${preview}${j.caption.length > 60 ? "..." : ""}"`;
+        });
+      reply = [
+        `Upcoming scheduled items (${pending.length}):`,
+        "",
+        ...lines,
+        "",
+        "Send /cancel <id> to cancel any item.",
+      ].join("\n");
+    }
+  } else if (!hasMedia && lower.startsWith("/cancel")) {
+    const rawId = text.replace(/^\/cancel\s*/i, "").replace(/^#/, "").trim().toLowerCase();
+    if (!rawId) {
+      reply = "Please include the job ID, e.g. /cancel a1b2c3d4. Send /scheduled to see IDs.";
+    } else {
+      const target = telegramScheduledJobs.find(
+        (j) => j.chatId === chatId && j.status === "pending" && j.id.toLowerCase().startsWith(rawId)
+      );
+      if (!target) {
+        reply = `No pending scheduled item found matching "${rawId}". Send /scheduled to check your list.`;
+      } else {
+        target.status = "cancelled";
+        target.executedAt = new Date().toISOString();
+        target.summary = "Cancelled by user via Telegram.";
+        saveTelegramSchedule();
+        reply = `Cancelled #${target.id} (${target.kind === "reminder" ? "Reminder" : "Scheduled post"} previously set for ${formatScheduleTimeUtc(target.scheduledFor)}).`;
+      }
+    }
   } else if (!hasMedia && lower === "/status") {
     const status = getIntegrationPresence();
+    const pendingCount = telegramScheduledJobs.filter(
+      (j) => j.status === "pending" && j.chatId === chatId
+    ).length;
     const xStatus = status.xPhotoReady
       ? "Connected (text, photos & videos ready)"
       : status.xPublishReady
@@ -3131,14 +3807,15 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       "PulsePilot Status",
       `Sync Mode: ${pollingActive ? "Live Polling" : "Webhook"}`,
       `Gemini AI: ${status.gemini ? "Ready" : "Not configured"}`,
-      `Windsor.ai: ${status.windsor ? "Connected (Threads, YouTube, TikTok)" : "Not configured"}`,
-      `Facebook: ${status.meta ? "Token saved (check Social Channels if expired)" : "Needs keys"}`,
+      `Windsor.ai: ${status.windsor ? "Connected (check Channels for linked accounts)" : "Not configured"}`,
+      `Facebook: ${status.meta ? "Token saved (or link Facebook Organic in Windsor.ai)" : "Link Facebook Organic in Windsor.ai"}`,
       `X / Twitter: ${xStatus}`,
       `YouTube: ${getOwnerYouTubeConnection()?.accessToken ? "Connected directly + Windsor.ai" : status.windsor ? "Ready via Windsor.ai (link upload)" : status.youtube ? "Keys ready — click Connect YouTube" : "Needs keys"}`,
       `TikTok: ${status.windsor ? "Ready via Windsor.ai (link upload)" : status.tiktok ? "Configured" : "Needs keys"}`,
       `LinkedIn: ${status.linkedin ? "Configured" : "Link in Windsor.ai"}`,
       `Cloudflare Pages: ${status.cloudflare ? "Connected" : "Needs keys"}`,
       `Media Inbox: ${telegramMediaInbox.length} item(s)`,
+      `Scheduled Queue: ${pendingCount} pending`,
     ].join("\n");
   } else {
     const ai = getGeminiClient();
@@ -3158,6 +3835,7 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
         title?: string;
         caption?: string;
         targetPlatforms?: string[];
+        scheduledFor?: string;
         brightness?: number;
         contrast?: number;
         saturation?: number;
@@ -3169,20 +3847,25 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       } = {};
 
       try {
+        const nowUtc = new Date().toISOString();
         const interaction = await ai.interactions.create({
           model: "gemini-3.5-flash-lite",
           input: [
+            `Current UTC time: ${nowUtc}`,
             recentHistory ? `Recent conversation:\n${recentHistory}` : "",
             inboxContext,
-            `Latest incoming message (${hasMedia ? (largestPhoto ? "includes a NEW PHOTO" : "includes a NEW VIDEO") : "text only"}): "${text || "Please prepare this media to post across all my platforms."}"`,
+            `Latest incoming message (${hasMedia ? (incomingPhoto ? "includes a NEW PHOTO" : "includes a NEW VIDEO") : "text only"}): "${text || "Media uploaded with no text yet."}"`,
           ]
             .filter(Boolean)
             .join("\n\n"),
           system_instruction: `You are PulsePilot, an AI social media manager replying inside Telegram in natural, friendly English (matching the user's language if they write in another language).
 Rules:
-1. Understand normal everyday commands: posting to all platforms ("post_all"), posting to specific platforms like X or Facebook ("post_platforms"), confirming to publish the latest inbox media ("publish_latest" for replies like "post it", "yes", "go ahead", "send it", "post the pic on X"), editing the photo ("edit_image"), reminders ("remind"), or general questions ("chat").
-2. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x".
-3. CRITICAL HONESTY RULE: NEVER claim or imply that a post was already published, sent, or is live on X, Facebook, or any other platform! Our server runs the real API calls right after your reply and automatically appends the exact live publish status receipt.`,
+1. DIRECT PUBLISHING (NO WEBSITE APPROVAL): The user controls everything straight from Telegram. Whenever they send a photo, video, OR text write-up with an instruction to post it (e.g. "post this", "publish this", "upload this", "share on Facebook", "post this caption: ..."), ALWAYS classify intent as "post_all", "post_platforms", or "publish_latest" — never tell them to open the website to approve or publish!
+2. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x". If they say "all", "everywhere", or give no specific platform while asking to post, use "post_all".
+3. Preserve the user's requested caption faithfully in "caption" (strip only the command words like "post this on Facebook with caption:"). If they give a follow-up caption for the latest media, put the NEW caption in "caption".
+4. SCHEDULING & REMINDERS: If the user specifies a future date or time to post or be reminded (e.g. "tomorrow at 6pm", "in 2 hours", "on Friday at 9am", "at 14:30"), calculate the exact future UTC ISO 8601 timestamp (e.g. "2026-12-31T18:00:00Z") relative to Current UTC time and put it in "scheduledFor". If no future time is requested, set "scheduledFor" to "".
+5. Use "edit_image" ONLY if they explicitly ask to adjust lighting/crop/filter/overlay without posting right now. Use "remind" for reminders without media. Use "chat" only for questions/conversation.
+6. CRITICAL HONESTY RULE: NEVER claim or imply that a post was already published, sent, or is live on X, Facebook, or any other platform! Our server runs the real API calls (or schedules them) right after your reply and automatically appends the exact live feedback receipt.`,
           generation_config: { thinking_level: "minimal" },
           store: false,
           response_format: {
@@ -3198,6 +3881,7 @@ Rules:
                 title: { type: "string" },
                 caption: { type: "string" },
                 targetPlatforms: { type: "array", items: { type: "string" } },
+                scheduledFor: { type: "string" },
                 brightness: { type: "number" },
                 contrast: { type: "number" },
                 saturation: { type: "number" },
@@ -3207,7 +3891,7 @@ Rules:
                 overlayText: { type: "string" },
                 reply: { type: "string" },
               },
-              required: ["intent", "title", "caption", "targetPlatforms", "reply"],
+              required: ["intent", "title", "caption", "targetPlatforms", "scheduledFor", "reply"],
             },
           },
         });
@@ -3217,6 +3901,7 @@ Rules:
         console.warn("[telegram gemini parse]", err instanceof Error ? err.message : err);
       }
 
+      const textPlatforms = extractPlatformsFromText(text);
       const normalizedTargets = (parsed.targetPlatforms || [])
         .map((p) => {
           const lowerP = p.toLowerCase().trim();
@@ -3224,22 +3909,27 @@ Rules:
         })
         .filter((p) => allPlatforms.includes(p));
 
+      const mergedTargets = Array.from(new Set([...normalizedTargets, ...textPlatforms]));
       const targets =
-        parsed.intent === "post_all"
+        parsed.intent === "post_all" ||
+        /\b(all platforms|everywhere|all social|my social media|all channels)\b/i.test(text)
           ? allPlatforms
-          : normalizedTargets;
+          : mergedTargets;
 
+      const scheduledIso = parseFutureScheduleIso(parsed.scheduledFor);
+      const explicitHold = hasExplicitHoldOrEdit(text);
+      const textWantsPost = hasDirectPostInstruction(text);
       const publishReceiptBlocks: string[] = [];
 
       if (hasMedia) {
         const item: TelegramMediaItem = {
           id: crypto.randomUUID(),
-          fileId: largestPhoto?.file_id || video?.file_id || "",
-          mediaType: largestPhoto ? "photo" : "video",
-          caption: parsed.caption || text || "Fresh upload ready for publishing.",
-          parsedTitle: parsed.title || (largestPhoto ? "Telegram Photo Post" : "Telegram Video Post"),
+          fileId: incomingPhoto?.file_id || incomingVideo?.file_id || "",
+          mediaType: incomingPhoto ? "photo" : "video",
+          caption: parsed.caption || text || "",
+          parsedTitle: parsed.title || (incomingPhoto ? "Telegram Photo Post" : "Telegram Video Post"),
           targetPlatforms: targets.length ? targets : allPlatforms,
-          intent: parsed.intent || "post_all",
+          intent: parsed.intent || (textWantsPost ? "post_all" : "ready"),
           editSettings: {
             brightness: parsed.brightness ?? 100,
             contrast: parsed.contrast ?? 100,
@@ -3258,13 +3948,44 @@ Rules:
           telegramMediaInbox.length = TELEGRAM_MEDIA_LIMIT;
         }
 
-        if (parsed.intent === "post_all" || parsed.intent === "post_platforms") {
+        const wantsPost =
+          !explicitHold &&
+          parsed.intent !== "edit_image" &&
+          (parsed.intent === "post_all" ||
+            parsed.intent === "post_platforms" ||
+            parsed.intent === "publish_latest" ||
+            textWantsPost ||
+            (mergedTargets.length > 0 && parsed.intent !== "remind"));
+
+        const effectiveCaption = item.caption || item.parsedTitle || "New post";
+
+        if (scheduledIso && (wantsPost || parsed.intent === "remind")) {
+          const job = enqueueTelegramJob({
+            kind: "post",
+            chatId,
+            title: item.parsedTitle,
+            caption: effectiveCaption,
+            targetPlatforms: item.targetPlatforms.slice(0, 7),
+            fileId: TELEGRAM_FILE_ID_RE.test(item.fileId) ? item.fileId : undefined,
+            mediaType: item.mediaType,
+            scheduledFor: scheduledIso,
+          });
+          publishReceiptBlocks.push(
+            [
+              `Scheduled #${job.id} (${item.mediaType === "video" ? "Video" : "Photo"} post)`,
+              `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+              `Platforms: ${job.targetPlatforms.map(formatPlatformLabel).join(", ")}`,
+              `Caption: "${effectiveCaption.replace(/\s+/g, " ").trim().slice(0, 140)}"`,
+              `I will post it automatically at that time and send you full feedback here. Send /cancel ${job.id} anytime to cancel.`,
+            ].join("\n")
+          );
+        } else if (wantsPost) {
           const results: PublishResult[] = [];
           for (const platform of item.targetPlatforms.slice(0, 7)) {
             results.push(
               await publishToPlatform({
                 platform,
-                caption: item.caption,
+                caption: effectiveCaption,
                 fileId: item.fileId,
                 mediaType: item.mediaType,
               })
@@ -3273,7 +3994,38 @@ Rules:
           if (results.some((r) => r.published)) {
             item.status = "published";
           }
-          publishReceiptBlocks.push(formatPublishReceiptLines(results));
+          publishReceiptBlocks.push(
+            formatTelegramPublishFeedback({
+              mediaType: item.mediaType,
+              title: item.parsedTitle,
+              caption: effectiveCaption,
+              results,
+            })
+          );
+        }
+      } else if (parsed.intent === "remind") {
+        const noteText = cleanText(parsed.caption || parsed.title || text, 1000);
+        if (scheduledIso) {
+          const job = enqueueTelegramJob({
+            kind: "reminder",
+            chatId,
+            title: cleanText(parsed.title || "Reminder", 200),
+            caption: noteText || "Time for your scheduled task!",
+            targetPlatforms: [],
+            scheduledFor: scheduledIso,
+          });
+          publishReceiptBlocks.push(
+            [
+              `Reminder scheduled (#${job.id})`,
+              `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+              `Note: "${job.caption.slice(0, 160)}"`,
+              `Send /cancel ${job.id} anytime to cancel.`,
+            ].join("\n")
+          );
+        } else {
+          publishReceiptBlocks.push(
+            'Please include a date or time (for example: "remind me in 2 hours" or "tomorrow at 9am UTC") so I know when to message you!'
+          );
         }
       } else if (parsed.intent === "edit_image" && latestItem) {
         latestItem.editSettings = {
@@ -3288,27 +4040,72 @@ Rules:
       } else if (parsed.intent === "publish_latest") {
         if (!latestItem) {
           publishReceiptBlocks.push(
-            "- Inbox: No photo or video found yet. Send a photo or video first, then tell me where to post it."
+            "- Inbox: No photo or video found yet. Send a photo, video, or write-up first with your instruction."
           );
         } else {
-          const chosenPlatforms = targets.length ? targets : latestItem.targetPlatforms;
-          const results: PublishResult[] = [];
-          for (const platform of chosenPlatforms.slice(0, 7)) {
-            results.push(
-              await publishToPlatform({
-                platform,
-                caption: latestItem.caption,
-                fileId: latestItem.fileId,
+          const chosenPlatforms = (targets.length ? targets : latestItem.targetPlatforms).slice(0, 7);
+          const candidateCaption = (parsed.caption || "").trim();
+          const hasNewCaption = Boolean(candidateCaption && !isGenericFollowUpPhrase(text));
+          const finalCaption = hasNewCaption
+            ? candidateCaption.slice(0, 2200)
+            : latestItem.caption || latestItem.parsedTitle;
+          if (hasNewCaption) {
+            latestItem.caption = finalCaption;
+          }
+          if (parsed.title?.trim() && hasNewCaption) {
+            latestItem.parsedTitle = parsed.title.trim().slice(0, 160);
+          }
+
+          if (scheduledIso) {
+            const job = enqueueTelegramJob({
+              kind: "post",
+              chatId,
+              title: latestItem.parsedTitle,
+              caption: finalCaption,
+              targetPlatforms: chosenPlatforms,
+              fileId: TELEGRAM_FILE_ID_RE.test(latestItem.fileId) ? latestItem.fileId : undefined,
+              mediaType: latestItem.mediaType,
+              scheduledFor: scheduledIso,
+            });
+            publishReceiptBlocks.push(
+              [
+                `Scheduled #${job.id} (${latestItem.mediaType === "video" ? "Video" : "Photo"} post)`,
+                `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+                `Platforms: ${job.targetPlatforms.map(formatPlatformLabel).join(", ")}`,
+                `Caption: "${finalCaption.replace(/\s+/g, " ").trim().slice(0, 140)}"`,
+                `I will post it automatically at that time and send you full feedback here. Send /cancel ${job.id} anytime to cancel.`,
+              ].join("\n")
+            );
+          } else {
+            const results: PublishResult[] = [];
+            for (const platform of chosenPlatforms) {
+              results.push(
+                await publishToPlatform({
+                  platform,
+                  caption: finalCaption,
+                  fileId: latestItem.fileId,
+                  mediaType: latestItem.mediaType,
+                })
+              );
+            }
+            if (results.some((r) => r.published)) {
+              latestItem.status = "published";
+            }
+            publishReceiptBlocks.push(
+              formatTelegramPublishFeedback({
                 mediaType: latestItem.mediaType,
+                title: latestItem.parsedTitle,
+                caption: finalCaption,
+                results,
               })
             );
           }
-          if (results.some((r) => r.published)) {
-            latestItem.status = "published";
-          }
-          publishReceiptBlocks.push(formatPublishReceiptLines(results));
         }
-      } else if (parsed.intent === "post_all" || parsed.intent === "post_platforms") {
+      } else if (
+        parsed.intent === "post_all" ||
+        parsed.intent === "post_platforms" ||
+        (!explicitHold && parsed.intent !== "edit_image" && parsed.intent !== "remind" && textWantsPost)
+      ) {
         const urlMatch = text.match(/https:\/\/[^\s<>"]+/i);
         const extractedMediaUrl = urlMatch ? isSafePublicHttpsUrl(urlMatch[0]) : undefined;
         const looksLikeVideo = Boolean(
@@ -3325,84 +4122,183 @@ Rules:
         const refersToLastMedia = Boolean(
           latestItem &&
             !extractedMediaUrl &&
-            (/\b(it|this|that|there|same|video|photo|image|reel|repost|again|above|latest|what about|also post)\b/i.test(
+            /\b(it|this|that|there|same|video|photo|image|pic|picture|reel|repost|again|above|latest|what about|also post)\b/i.test(
               text
-            ) ||
-              text.length <= 80)
+            ) &&
+            !/\b(text only|write-?up|just text|no photo|no video)\b/i.test(text)
         );
         const reuseCaption = Boolean(
           refersToLastMedia &&
             latestItem &&
-            (!parsed.caption?.trim() ||
-              /\b(what about|post it|post that|post this|send it|share it|there|also post)\b/i.test(
-                text
-              ))
+            latestItem.caption &&
+            (!parsed.caption?.trim() || isGenericFollowUpPhrase(text))
         );
-        const cleanedCaption = reuseCaption && latestItem
-          ? latestItem.caption.slice(0, 2200)
-          : (parsed.caption || text)
-              .replace(/https:\/\/[^\s<>"]+/gi, "")
-              .trim()
-              .slice(0, 2200) || text.slice(0, 2200);
-        const chosenPlatforms = targets.length
-          ? targets
-          : parsed.intent === "post_all"
-          ? allPlatforms
-          : [];
+        const cleanedCaption =
+          reuseCaption && latestItem
+            ? latestItem.caption.slice(0, 2200)
+            : (parsed.caption || text)
+                .replace(/https:\/\/[^\s<>"]+/gi, "")
+                .trim()
+                .slice(0, 2200) || text.slice(0, 2200);
+        const chosenPlatforms = (targets.length ? targets : allPlatforms).slice(0, 7);
+        const chosenFileId = refersToLastMedia ? latestItem?.fileId : undefined;
+        const chosenMediaType = refersToLastMedia ? latestItem?.mediaType : inferredMediaType;
+
         if (chosenPlatforms.length > 0) {
-          const results: PublishResult[] = [];
-          for (const platform of chosenPlatforms.slice(0, 7)) {
-            results.push(
-              await publishToPlatform({
-                platform,
+          if (scheduledIso) {
+            const job = enqueueTelegramJob({
+              kind: "post",
+              chatId,
+              title:
+                parsed.title ||
+                (chosenMediaType === "video"
+                  ? "Scheduled Video Post"
+                  : chosenMediaType === "photo"
+                  ? "Scheduled Photo Post"
+                  : "Scheduled Post"),
+              caption: cleanedCaption,
+              targetPlatforms: chosenPlatforms,
+              fileId: chosenFileId && TELEGRAM_FILE_ID_RE.test(chosenFileId) ? chosenFileId : undefined,
+              mediaType: chosenMediaType,
+              mediaUrl: extractedMediaUrl,
+              scheduledFor: scheduledIso,
+            });
+            publishReceiptBlocks.push(
+              [
+                `Scheduled #${job.id} (${chosenMediaType === "video" ? "Video" : chosenMediaType === "photo" ? "Photo" : "Text"} post)`,
+                `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+                `Platforms: ${job.targetPlatforms.map(formatPlatformLabel).join(", ")}`,
+                `Caption: "${cleanedCaption.replace(/\s+/g, " ").trim().slice(0, 140)}"`,
+                `I will post it automatically at that time and send you full feedback here. Send /cancel ${job.id} anytime to cancel.`,
+              ].join("\n")
+            );
+          } else {
+            const results: PublishResult[] = [];
+            for (const platform of chosenPlatforms) {
+              results.push(
+                await publishToPlatform({
+                  platform,
+                  caption: cleanedCaption,
+                  fileId: chosenFileId,
+                  mediaUrl: extractedMediaUrl,
+                  mediaType: chosenMediaType,
+                })
+              );
+            }
+            if (refersToLastMedia && latestItem && results.some((r) => r.published)) {
+              latestItem.status = "published";
+            }
+            publishReceiptBlocks.push(
+              formatTelegramPublishFeedback({
+                mediaType: chosenMediaType,
+                title: parsed.title,
                 caption: cleanedCaption,
-                fileId: refersToLastMedia ? latestItem?.fileId : undefined,
-                mediaUrl: extractedMediaUrl,
-                mediaType: refersToLastMedia ? latestItem?.mediaType : inferredMediaType,
+                results,
               })
             );
           }
-          if (refersToLastMedia && latestItem && results.some((r) => r.published)) {
-            latestItem.status = "published";
-          }
-          publishReceiptBlocks.push(formatPublishReceiptLines(results));
         }
       }
 
       const baseReply =
         parsed.reply ||
         (hasMedia
-          ? "Saved your media in the PulsePilot Telegram Inbox."
+          ? publishReceiptBlocks.length
+            ? "Got it! Handling your post straight from Telegram:"
+            : "Got your media! Reply with where to post it and what caption to use (for example: 'post this on Threads and YouTube with caption: ...') and I'll publish it right here — no website approval needed."
           : "Got it!");
       reply = publishReceiptBlocks.length
-        ? `${baseReply}\n\nPublish status:\n${publishReceiptBlocks.join("\n")}`
+        ? `${baseReply}\n\n${publishReceiptBlocks.join("\n\n")}`
         : baseReply;
     } else if (hasMedia) {
-      telegramMediaInbox.unshift({
+      const fallbackItem: TelegramMediaItem = {
         id: crypto.randomUUID(),
-        fileId: largestPhoto?.file_id || video?.file_id || "",
-        mediaType: largestPhoto ? "photo" : "video",
-        caption: text || "Uploaded from Telegram.",
-        parsedTitle: largestPhoto ? "Telegram Photo Upload" : "Telegram Video Upload",
-        targetPlatforms: allPlatforms,
-        intent: "post_all",
+        fileId: incomingPhoto?.file_id || incomingVideo?.file_id || "",
+        mediaType: incomingPhoto ? "photo" : "video",
+        caption: text || "",
+        parsedTitle: incomingPhoto ? "Telegram Photo Upload" : "Telegram Video Upload",
+        targetPlatforms: extractPlatformsFromText(text).length ? extractPlatformsFromText(text) : allPlatforms,
+        intent: hasDirectPostInstruction(text) ? "post_all" : "ready",
         editSettings: defaultEditSettings(),
         status: "ready",
         sender,
         createdAt: new Date().toISOString(),
-      });
+      };
+      telegramMediaInbox.unshift(fallbackItem);
       if (telegramMediaInbox.length > TELEGRAM_MEDIA_LIMIT) {
         telegramMediaInbox.length = TELEGRAM_MEDIA_LIMIT;
       }
-      reply = "Saved your media in the PulsePilot Telegram Inbox! Open the dashboard to edit or publish across platforms.";
+
+      if (hasDirectPostInstruction(text)) {
+        const results: PublishResult[] = [];
+        for (const platform of fallbackItem.targetPlatforms.slice(0, 7)) {
+          results.push(
+            await publishToPlatform({
+              platform,
+              caption: fallbackItem.caption || fallbackItem.parsedTitle,
+              fileId: fallbackItem.fileId,
+              mediaType: fallbackItem.mediaType,
+            })
+          );
+        }
+        if (results.some((r) => r.published)) {
+          fallbackItem.status = "published";
+        }
+        reply = formatTelegramPublishFeedback({
+          mediaType: fallbackItem.mediaType,
+          title: fallbackItem.parsedTitle,
+          caption: fallbackItem.caption || fallbackItem.parsedTitle,
+          results,
+        });
+      } else {
+        reply =
+          "Got your media! Tell me where to post it and what caption to use (for example: 'post this everywhere') and I'll post it straight from Telegram.";
+      }
+    } else if (hasDirectPostInstruction(text)) {
+      const fallbackPlatforms = extractPlatformsFromText(text);
+      const chosen = (fallbackPlatforms.length ? fallbackPlatforms : allPlatforms).slice(0, 7);
+      const results: PublishResult[] = [];
+      for (const platform of chosen) {
+        results.push(
+          await publishToPlatform({
+            platform,
+            caption: text.slice(0, 2200),
+          })
+        );
+      }
+      reply = formatTelegramPublishFeedback({
+        title: "Telegram Post",
+        caption: text,
+        results,
+      });
     } else {
-      reply = "Connected and receiving your messages! Check GEMINI_API_KEY in Settings > Secrets to unlock full natural-English AI replies.";
+      reply = "Connected and receiving your messages! Send a photo, video, or write-up with instructions like 'post this on Threads and YouTube' and I'll post it right away.";
     }
   }
 
   if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
-    const trimmedReply = reply.slice(0, 3900);
+    const voiceHeader = voiceTranscript
+      ? `Heard your voice note: "${voiceTranscript.slice(0, 320)}"\n\n`
+      : "";
+    const trimmedReply = `${voiceHeader}${reply}`.slice(0, 3900);
     await telegramApi("sendMessage", { chat_id: chatId, text: trimmedReply });
+
+    const shouldSpeak = Boolean(incomingVoice) || wantsAudioReply(text);
+    if (shouldSpeak) {
+      const wavBuffer = await synthesizeTelegramAudio(reply);
+      if (wavBuffer) {
+        const sentAudio = await sendTelegramAudio(chatId, wavBuffer);
+        if (sentAudio) {
+          recordTelegramEvent({
+            direction: "out",
+            sender: "PulsePilot",
+            text: "[Audio reply sent]",
+            status: "Voice reply",
+          });
+        }
+      }
+    }
+
     recordTelegramChatTurn("assistant", trimmedReply);
     recordTelegramEvent({
       direction: "out",
@@ -3410,6 +4306,109 @@ Rules:
       text: trimmedReply.slice(0, 240),
       status: "Replied",
     });
+  }
+}
+
+async function runDueTelegramJobs() {
+  if (telegramSchedulerBusy) return;
+  const appUrl = (process.env.APP_URL || "").trim();
+  if (process.env.TELEGRAM_DISABLE_POLLING === "true" || appUrl.includes("ais-dev-")) {
+    return;
+  }
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) return;
+
+  const now = Date.now();
+  const dueJobs = telegramScheduledJobs.filter(
+    (j) => j.status === "pending" && Date.parse(j.scheduledFor) <= now
+  );
+  if (!dueJobs.length) return;
+
+  telegramSchedulerBusy = true;
+  try {
+    for (const job of dueJobs) {
+      job.status = "running";
+      saveTelegramSchedule();
+
+      const destChatId = job.chatId || process.env.TELEGRAM_OWNER_CHAT_ID?.trim() || "";
+      try {
+        if (job.kind === "reminder") {
+          const reminderMsg = [
+            `Reminder (#${job.id})`,
+            job.caption,
+            "",
+            `Scheduled for: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+          ].join("\n");
+          if (destChatId) {
+            await telegramApi("sendMessage", { chat_id: destChatId, text: reminderMsg.slice(0, 3900) });
+            recordTelegramEvent({
+              direction: "out",
+              sender: "PulsePilot",
+              text: `Sent reminder #${job.id}: ${job.caption.slice(0, 180)}`,
+              status: "Reminder sent",
+            });
+          }
+          job.status = "done";
+          job.executedAt = new Date().toISOString();
+          job.summary = "Reminder delivered to Telegram.";
+        } else {
+          const safeFileId =
+            job.fileId && TELEGRAM_FILE_ID_RE.test(job.fileId) ? job.fileId : undefined;
+          const safeUrl = job.mediaUrl ? isSafePublicHttpsUrl(job.mediaUrl) : undefined;
+          const results: PublishResult[] = [];
+          for (const platform of job.targetPlatforms.slice(0, 7)) {
+            results.push(
+              await publishToPlatform({
+                platform,
+                caption: job.caption,
+                fileId: safeFileId,
+                mediaType: job.mediaType,
+                mediaUrl: safeUrl,
+              })
+            );
+          }
+          const okCount = results.filter((r) => r.published).length;
+          job.status = okCount > 0 ? "done" : "failed";
+          job.executedAt = new Date().toISOString();
+          job.summary = `Posted to ${okCount} of ${results.length} platform(s).`;
+
+          const feedbackMsg = formatTelegramPublishFeedback({
+            mediaType: job.mediaType,
+            title: job.title,
+            caption: job.caption,
+            results,
+            scheduledFor: job.scheduledFor,
+            jobId: job.id,
+          }).slice(0, 3900);
+
+          if (destChatId) {
+            await telegramApi("sendMessage", { chat_id: destChatId, text: feedbackMsg });
+            recordTelegramChatTurn("assistant", feedbackMsg);
+            recordTelegramEvent({
+              direction: "out",
+              sender: "PulsePilot",
+              text: `Scheduled #${job.id}: ${job.summary}`,
+              status: okCount > 0 ? "Scheduled post sent" : "Scheduled post failed",
+            });
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to run scheduled item.";
+        job.status = "failed";
+        job.executedAt = new Date().toISOString();
+        job.summary = msg.slice(0, 400);
+        if (destChatId) {
+          await telegramApi("sendMessage", {
+            chat_id: destChatId,
+            text: `Scheduled item #${job.id} could not run: ${job.summary}`,
+          }).catch(() => {});
+        }
+      } finally {
+        saveTelegramSchedule();
+      }
+    }
+  } finally {
+    telegramSchedulerBusy = false;
   }
 }
 
@@ -3776,6 +4775,27 @@ app.post("/api/ai/edit-command", async (req, res) => {
 
 app.get("/api/telegram/inbox", (_req, res) => {
   res.json({ items: telegramMediaInbox });
+});
+
+app.get("/api/telegram/scheduled", (_req, res) => {
+  const ordered = [...telegramScheduledJobs]
+    .sort((a, b) => Date.parse(a.scheduledFor) - Date.parse(b.scheduledFor))
+    .map(sanitizeTelegramJobPublic);
+  res.json({ jobs: ordered });
+});
+
+app.delete("/api/telegram/scheduled/:id", (req, res) => {
+  if (!isAllowedXOrigin(req.headers.origin)) {
+    return res.status(403).json({ error: "Forbidden origin." });
+  }
+  const id = cleanText(req.params.id, 40).toLowerCase();
+  const idx = telegramScheduledJobs.findIndex((j) => j.id.toLowerCase() === id);
+  if (idx < 0) {
+    return res.status(404).json({ error: "Scheduled item not found." });
+  }
+  const [removed] = telegramScheduledJobs.splice(idx, 1);
+  saveTelegramSchedule();
+  res.json({ ok: true, id: removed.id });
 });
 
 // Stream Telegram photo/video safely through server so TELEGRAM_BOT_TOKEN never leaks to browser
@@ -4235,9 +5255,13 @@ async function start() {
     }
   }
 
+  loadTelegramSchedule();
+
   app.listen(PORT, HOST, () => {
     console.log(`PulsePilot running at http://${HOST}:${PORT}`);
     void bootstrapTelegramSync();
+    setTimeout(() => void runDueTelegramJobs(), 5_000);
+    setInterval(() => void runDueTelegramJobs(), 30_000);
   });
 }
 

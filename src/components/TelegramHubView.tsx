@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  Bell,
+  CalendarClock,
   Check,
   Copy,
   Film,
@@ -11,6 +13,7 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   Unlink,
 } from 'lucide-react';
 import { APP_IMAGES } from '../lib/media';
@@ -45,6 +48,36 @@ interface TelegramStatus {
   error?: string;
 }
 
+interface TelegramScheduledJob {
+  id: string;
+  kind: 'post' | 'reminder';
+  title: string;
+  caption: string;
+  targetPlatforms: string[];
+  mediaType: 'photo' | 'video' | null;
+  scheduledFor: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
+  createdAt: string;
+  executedAt: string | null;
+  summary: string | null;
+}
+
+function formatScheduledDate(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return iso;
+  return (
+    d.toLocaleString('en-US', {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'UTC',
+    }) + ' UTC'
+  );
+}
+
 interface Props {
   onEditMedia?: (item: TelegramMediaItem) => void;
 }
@@ -52,6 +85,8 @@ interface Props {
 export const TelegramHubView: React.FC<Props> = ({ onEditMedia }) => {
   const [status, setStatus] = useState<TelegramStatus | null>(null);
   const [inbox, setInbox] = useState<TelegramMediaItem[]>([]);
+  const [scheduledJobs, setScheduledJobs] = useState<TelegramScheduledJob[]>([]);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [testText, setTestText] = useState(
     'PulsePilot check-in: your Telegram control center is connected.'
@@ -69,16 +104,19 @@ export const TelegramHubView: React.FC<Props> = ({ onEditMedia }) => {
     setLoading(true);
     setError('');
     try {
-      const [statusRes, inboxRes] = await Promise.all([
+      const [statusRes, inboxRes, schedRes] = await Promise.all([
         fetch('/api/telegram/status', { cache: 'no-store' }),
         fetch('/api/telegram/inbox', { cache: 'no-store' }),
+        fetch('/api/telegram/scheduled', { cache: 'no-store' }),
       ]);
-      const [statusData, inboxData] = await Promise.all([
+      const [statusData, inboxData, schedData] = await Promise.all([
         statusRes.json(),
         inboxRes.json(),
+        schedRes.ok ? schedRes.json() : Promise.resolve({ jobs: [] }),
       ]);
       setStatus(statusData);
       setInbox(Array.isArray(inboxData.items) ? inboxData.items : []);
+      setScheduledJobs(Array.isArray(schedData.jobs) ? schedData.jobs : []);
       if (!webhookDirty) {
         setWebhookInput(statusData.webhookUrl || statusData.suggestedWebhookUrl || '');
       }
@@ -227,6 +265,25 @@ export const TelegramHubView: React.FC<Props> = ({ onEditMedia }) => {
       setError(err instanceof Error ? err.message : 'Publish failed.');
     } finally {
       setPublishingId(null);
+    }
+  }
+
+  async function removeScheduledJob(id: string) {
+    setCancellingId(id);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await fetch(`/api/telegram/scheduled/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not remove scheduled item.');
+      setScheduledJobs((prev) => prev.filter((job) => job.id !== id));
+      setFeedback(`Removed scheduled item #${id}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove scheduled item.');
+    } finally {
+      setCancellingId(null);
     }
   }
 
@@ -495,6 +552,112 @@ export const TelegramHubView: React.FC<Props> = ({ onEditMedia }) => {
         )}
       </section>
 
+      {/* Scheduled Posts & Reminders */}
+      <section className="bg-[#FFFEFB] border border-[#E3DFD6] rounded-3xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-xl font-semibold text-[#1D241C]">
+              Scheduled posts &amp; reminders
+            </h2>
+            <p className="text-xs text-[#737B70] mt-0.5">
+              Items you scheduled from Telegram automatically post or remind you at their due time, then send full feedback back to your chat.
+            </p>
+          </div>
+          <span className="text-xs font-semibold text-[#5A6357] tabular-nums">
+            {scheduledJobs.filter((j) => j.status === 'pending').length} upcoming
+          </span>
+        </div>
+
+        {scheduledJobs.length === 0 ? (
+          <div className="rounded-2xl bg-[#F9F7F2] border border-dashed border-[#D8D3C8] p-8 text-center">
+            <CalendarClock className="w-6 h-6 text-[#869A7B] mx-auto mb-2" />
+            <p className="text-sm font-semibold text-[#1D241C]">Nothing scheduled yet</p>
+            <p className="text-xs text-[#737B70] mt-1 max-w-md mx-auto">
+              Send a video to your Telegram bot and say{' '}
+              <span className="italic text-[#1D241C]">
+                &ldquo;Post this tomorrow at 6pm UTC on Threads and YouTube&rdquo;
+              </span>{' '}
+              or{' '}
+              <span className="italic text-[#1D241C]">
+                &ldquo;Remind me in 2 hours to film a new reel.&rdquo;
+              </span>
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-[#EFECE4]">
+            {scheduledJobs.map((job) => (
+              <div
+                key={job.id}
+                className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#1D241C]">
+                      {job.kind === 'reminder' ? (
+                        <Bell className="w-3.5 h-3.5 text-[#869A7B]" />
+                      ) : (
+                        <CalendarClock className="w-3.5 h-3.5 text-[#869A7B]" />
+                      )}
+                      {job.kind === 'reminder'
+                        ? 'Reminder'
+                        : `Scheduled ${job.mediaType || 'text'} post`}
+                    </span>
+                    <code className="font-mono text-[11px] text-[#737B70]">#{job.id}</code>
+                    <span
+                      className={`text-[11px] font-semibold capitalize ${
+                        job.status === 'done'
+                          ? 'text-[#3E6436]'
+                          : job.status === 'failed'
+                          ? 'text-[#A6281A]'
+                          : job.status === 'cancelled'
+                          ? 'text-[#737B70]'
+                          : 'text-[#5A6357]'
+                      }`}
+                    >
+                      {job.status}
+                    </span>
+                  </div>
+                  <p className="text-sm text-[#1D241C] line-clamp-2">{job.caption || job.title}</p>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#737B70]">
+                    <span className="tabular-nums">{formatScheduledDate(job.scheduledFor)}</span>
+                    {job.targetPlatforms.length > 0 && (
+                      <span className="inline-flex flex-wrap items-center gap-1.5">
+                        {job.targetPlatforms.map((p) => (
+                          <span
+                            key={p}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#F9F7F2] border border-[#E3DFD6] rounded-full text-[10px] text-[#1D241C] capitalize"
+                          >
+                            <PlatformIcon platform={p as PlatformId} className="w-2.5 h-2.5" />
+                            {p === 'x' ? 'X' : p}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </div>
+                  {job.summary && (
+                    <p className="text-[11px] text-[#5A6357]">{job.summary}</p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={cancellingId === job.id}
+                  onClick={() => removeScheduledJob(job.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#A6281A] bg-[#FDF1EF] hover:bg-[#F9DDD8] border border-[#F2CFC9] rounded-full transition-colors shrink-0 self-start sm:self-center disabled:opacity-50"
+                >
+                  {cancellingId === job.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  {job.status === 'pending' ? 'Cancel' : 'Remove'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-6 space-y-6">
           <div className="bg-[#FFFEFB] border border-[#E3DFD6] rounded-3xl p-6 space-y-4">
@@ -683,11 +846,13 @@ export const TelegramHubView: React.FC<Props> = ({ onEditMedia }) => {
             <h2 className="font-display text-lg font-semibold text-[#1D241C] mb-3">Natural English &amp; commands</h2>
             <div className="divide-y divide-[#EFECE4] text-sm">
               {[
-                { cmd: 'Send photo/video', desc: 'Say "post this on all my platforms" or pick specific ones' },
-                { cmd: 'Photo edit request', desc: '"Make it warmer, sage look, crop 4:5 with headline Friday"' },
-                { cmd: '/status', desc: 'Check Gemini AI, social channels, media inbox, and Cloudflare' },
-                { cmd: '/post <idea>', desc: 'Ask Gemini to write a social post with hashtags' },
-                { cmd: '/remind <task>', desc: 'Acknowledge a reminder and get timing advice' },
+                { cmd: 'Send photo/video', desc: 'Post now and get full feedback of what went live on each platform' },
+                { cmd: 'Voice note', desc: 'Speak in English — PulsePilot transcribes, runs it, and replies in audio + text' },
+                { cmd: 'Schedule with time', desc: '"Post this tomorrow at 6pm UTC on YouTube and Threads"' },
+                { cmd: 'Set a reminder', desc: '"Remind me in 2 hours to film a new reel"' },
+                { cmd: '/scheduled', desc: 'List upcoming scheduled posts and reminders in Telegram' },
+                { cmd: '/cancel <id>', desc: 'Cancel any pending scheduled post or reminder' },
+                { cmd: '/status', desc: 'Check Gemini AI, social channels, inbox, and scheduled queue' },
               ].map((row) => (
                 <div key={row.cmd} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                   <code className="font-mono text-xs font-semibold text-[#6F8464]">{row.cmd}</code>
