@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { auth, testFirestoreConnection } from './lib/firebase';
+import { restoreOAuthVaultFromFirestore } from './lib/oauthVault';
 import {
   addChatMessage,
   createAutomation,
@@ -161,6 +162,7 @@ export default function App() {
   useEffect(() => {
     if (authReady && user) {
       refreshWorkspace(user.uid);
+      void restoreOAuthVaultFromFirestore(user);
     }
   }, [authReady, user, refreshWorkspace]);
 

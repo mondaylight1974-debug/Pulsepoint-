@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, Loader2, LogOut, RefreshCw } from 'lucide-react';
 import { PlatformIcon } from './PlatformIcon';
+import { auth } from '../lib/firebase';
+import { OAUTH_VAULT_RESTORED_EVENT, syncOAuthVaultToFirestore } from '../lib/oauthVault';
 
 export interface XOAuthStatus {
   configured: boolean;
@@ -70,6 +72,13 @@ export const ConnectXButton: React.FC<Props> = ({ compact = false, onStatusChang
 
   useEffect(() => {
     void fetchStatus();
+    const onVaultRestored = () => {
+      void fetchStatus(true);
+    };
+    window.addEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    return () => {
+      window.removeEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    };
   }, [fetchStatus]);
 
   useEffect(() => {
@@ -82,7 +91,9 @@ export const ConnectXButton: React.FC<Props> = ({ compact = false, onStatusChang
         popupRef.current = null;
         setConnecting(false);
         setError(null);
-        void fetchStatus();
+        void syncOAuthVaultToFirestore(auth.currentUser).finally(() => {
+          void fetchStatus(true);
+        });
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
@@ -147,6 +158,7 @@ export const ConnectXButton: React.FC<Props> = ({ compact = false, onStatusChang
                 setConnecting(false);
                 setError(null);
                 setStatus(data);
+                void syncOAuthVaultToFirestore(auth.currentUser);
                 onStatusChangeRef.current?.(data);
               } else if (data.lastAttempt?.outcome === 'error') {
                 setError(data.lastAttempt.reason);
@@ -171,7 +183,8 @@ export const ConnectXButton: React.FC<Props> = ({ compact = false, onStatusChang
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(data.error || 'Could not disconnect X.');
-      await fetchStatus();
+      await syncOAuthVaultToFirestore(auth.currentUser);
+      await fetchStatus(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Disconnect failed.');
     } finally {

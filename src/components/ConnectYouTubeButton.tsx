@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, Loader2, LogOut, RefreshCw } from 'lucide-react';
 import { PlatformIcon } from './PlatformIcon';
+import { auth } from '../lib/firebase';
+import { OAUTH_VAULT_RESTORED_EVENT, syncOAuthVaultToFirestore } from '../lib/oauthVault';
 
 interface YouTubeOAuthStatus {
   configured: boolean;
@@ -63,6 +65,13 @@ export const ConnectYouTubeButton: React.FC = () => {
 
   useEffect(() => {
     void fetchStatus();
+    const onVaultRestored = () => {
+      void fetchStatus();
+    };
+    window.addEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    return () => {
+      window.removeEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    };
   }, [fetchStatus]);
 
   useEffect(() => {
@@ -75,7 +84,9 @@ export const ConnectYouTubeButton: React.FC = () => {
         popupRef.current = null;
         setConnecting(false);
         setError(null);
-        void fetchStatus();
+        void syncOAuthVaultToFirestore(auth.currentUser).finally(() => {
+          void fetchStatus();
+        });
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
@@ -131,6 +142,7 @@ export const ConnectYouTubeButton: React.FC = () => {
                 setConnecting(false);
                 setError(null);
                 setStatus(d);
+                void syncOAuthVaultToFirestore(auth.currentUser);
               } else if (d.lastAttempt?.outcome === 'error') {
                 setError(d.lastAttempt.reason);
               }
@@ -153,6 +165,7 @@ export const ConnectYouTubeButton: React.FC = () => {
         credentials: 'include',
       });
       if (!res.ok) throw new Error('Could not disconnect YouTube.');
+      await syncOAuthVaultToFirestore(auth.currentUser);
       await fetchStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Disconnect failed.');

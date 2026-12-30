@@ -146,6 +146,7 @@ interface YouTubeTokenConnection {
   channelId: string;
   channelTitle: string;
   connectedAt: string;
+  ownerUid?: string;
 }
 
 const ytGlobalStore = globalThis as typeof globalThis & {
@@ -168,6 +169,7 @@ function getOwnerYouTubeConnection(): YouTubeTokenConnection | null {
 
 function setOwnerYouTubeConnection(conn: YouTubeTokenConnection | null): void {
   ytGlobalStore.__ytOwnerConn = conn;
+  persistEncryptedVaultToDisk();
 }
 
 function recordYouTubeOAuthAttempt(outcome: "ok" | "error", reason: string): void {
@@ -241,12 +243,14 @@ async function getValidYouTubeAccessToken(): Promise<string | null> {
     });
     const json = (await r.json().catch(() => ({}))) as {
       access_token?: string;
+      refresh_token?: string;
       expires_in?: number;
     };
     if (!r.ok || !json.access_token) return null;
     setOwnerYouTubeConnection({
       ...conn,
       accessToken: json.access_token,
+      refreshToken: json.refresh_token || conn.refreshToken,
       expiresAt: Date.now() + (json.expires_in || 3600) * 1000,
     });
     return json.access_token;
@@ -269,6 +273,7 @@ interface XTokenConnection {
   username: string;
   name: string;
   connectedAt: string;
+  ownerUid?: string;
 }
 
 interface XOAuthDiagnostic {
@@ -282,6 +287,7 @@ const xGlobalStore = globalThis as typeof globalThis & {
   __xOAuthSessions?: Map<string, number>;
   __xOwnerConnection?: XTokenConnection | null;
   __xLastOAuthAttempt?: XOAuthDiagnostic | null;
+  __oauthVaultLoaded?: boolean;
 };
 
 const xPendingStates = (xGlobalStore.__xOAuthPendingStates ??= new Map());
@@ -301,6 +307,186 @@ function getOwnerXConnection(): XTokenConnection | null {
 
 function setOwnerXConnection(conn: XTokenConnection | null) {
   xGlobalStore.__xOwnerConnection = conn;
+  persistEncryptedVaultToDisk();
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted OAuth Vault (AES-256-GCM, HKDF domain-separated keys)
+// Plaintext tokens NEVER leave server.ts or touch browser/Firestore directly.
+// ---------------------------------------------------------------------------
+const OAUTH_VAULT_FILE = path.join(__dirname, ".data", "oauth_vault.json");
+const OAUTH_CIPHER_MAX_LEN = 8192;
+
+function getVaultEncryptionKey(provider: "youtube" | "x"): Buffer | null {
+  const master = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
+  const providerSecret =
+    provider === "youtube"
+      ? process.env["YOUTUBE_CLIENT_SECRET"]?.trim()
+      : process.env["X_CLIENT_SECRET"]?.trim();
+  const source = master || providerSecret;
+  if (!source || source.length < 8) return null;
+  const info = provider === "youtube" ? "pulsepilot-oauth-yt-v1" : "pulsepilot-oauth-x-v1";
+  return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(source, "utf8"), Buffer.alloc(0), Buffer.from(info, "utf8"), 32));
+}
+
+function encryptOAuthBundle(provider: "youtube" | "x", payload: object): string | null {
+  const key = getVaultEncryptionKey(provider);
+  if (!key) return null;
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v1.${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+  } catch {
+    return null;
+  }
+}
+
+function decryptOAuthBundle<T extends Record<string, unknown>>(
+  provider: "youtube" | "x",
+  blob: unknown
+): T | null {
+  if (typeof blob !== "string" || blob.length < 16 || blob.length > OAUTH_CIPHER_MAX_LEN) return null;
+  const key = getVaultEncryptionKey(provider);
+  if (!key) return null;
+  const parts = blob.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return null;
+  try {
+    const iv = Buffer.from(parts[1], "base64url");
+    const tag = Buffer.from(parts[2], "base64url");
+    const ciphertext = Buffer.from(parts[3], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
+function isValidYouTubeConnPayload(p: Record<string, unknown>): p is YouTubeTokenConnection & Record<string, unknown> {
+  return (
+    typeof p.accessToken === "string" &&
+    p.accessToken.length > 0 &&
+    typeof p.refreshToken === "string" &&
+    typeof p.expiresAt === "number" &&
+    Number.isFinite(p.expiresAt) &&
+    typeof p.channelId === "string" &&
+    typeof p.channelTitle === "string" &&
+    typeof p.connectedAt === "string"
+  );
+}
+
+function isValidXConnPayload(p: Record<string, unknown>): p is XTokenConnection & Record<string, unknown> {
+  return (
+    typeof p.accessToken === "string" &&
+    p.accessToken.length > 0 &&
+    typeof p.refreshToken === "string" &&
+    typeof p.expiresAt === "number" &&
+    Number.isFinite(p.expiresAt) &&
+    typeof p.username === "string" &&
+    typeof p.name === "string" &&
+    typeof p.connectedAt === "string"
+  );
+}
+
+function persistEncryptedVaultToDisk(): void {
+  try {
+    const dir = path.dirname(OAUTH_VAULT_FILE);
+    const ytConn = ytGlobalStore.__ytOwnerConn ?? null;
+    const xConn = xGlobalStore.__xOwnerConnection ?? null;
+    const youtube = ytConn ? encryptOAuthBundle("youtube", ytConn) : null;
+    const x = xConn ? encryptOAuthBundle("x", xConn) : null;
+    if (!youtube && !x) {
+      if (fs.existsSync(OAUTH_VAULT_FILE)) fs.unlinkSync(OAUTH_VAULT_FILE);
+      return;
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      OAUTH_VAULT_FILE,
+      JSON.stringify({ youtube, x, updatedAt: new Date().toISOString() }),
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {
+    // Non-fatal on read-only or ephemeral filesystems; Firestore vault remains source of truth.
+  }
+}
+
+function loadEncryptedVaultFromDiskOnce(): void {
+  if (xGlobalStore.__oauthVaultLoaded) return;
+  xGlobalStore.__oauthVaultLoaded = true;
+  try {
+    if (!fs.existsSync(OAUTH_VAULT_FILE)) return;
+    const raw = fs.readFileSync(OAUTH_VAULT_FILE, "utf8");
+    const parsed = JSON.parse(raw) as { youtube?: unknown; x?: unknown };
+    if (!ytGlobalStore.__ytOwnerConn && parsed.youtube) {
+      const yt = decryptOAuthBundle("youtube", parsed.youtube);
+      if (yt && isValidYouTubeConnPayload(yt)) {
+        ytGlobalStore.__ytOwnerConn = yt;
+      }
+    }
+    if (!xGlobalStore.__xOwnerConnection && parsed.x) {
+      const x = decryptOAuthBundle("x", parsed.x);
+      if (x && isValidXConnPayload(x)) {
+        xGlobalStore.__xOwnerConnection = x;
+      }
+    }
+  } catch {
+    // Ignore corrupt/unreadable vault file safely
+  }
+}
+
+loadEncryptedVaultFromDiskOnce();
+
+let cachedFirebaseApiKey: string | null = null;
+function getFirebaseWebApiKey(): string {
+  if (cachedFirebaseApiKey !== null) return cachedFirebaseApiKey;
+  try {
+    const cfgPath = path.join(__dirname, "firebase-applet-config.json");
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { apiKey?: string };
+    cachedFirebaseApiKey = typeof cfg.apiKey === "string" ? cfg.apiKey.trim() : "";
+  } catch {
+    cachedFirebaseApiKey = "";
+  }
+  return cachedFirebaseApiKey;
+}
+
+async function verifyFirebaseBearerToken(
+  req: express.Request
+): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken || idToken.length > 4096) return null;
+  const apiKey = getFirebaseWebApiKey();
+  if (!apiKey) return null;
+  try {
+    const r = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!r.ok) return null;
+    const data = (await r.json().catch(() => ({}))) as {
+      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
+    };
+    const u = data.users?.[0];
+    if (!u?.localId || !u.emailVerified) return null;
+    return {
+      uid: u.localId,
+      email: u.email || "",
+      emailVerified: Boolean(u.emailVerified),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function getAppBaseUrl(): string {
@@ -456,7 +642,9 @@ function getXCredentialState() {
   const clientSecret = process.env["X_CLIENT_SECRET"]?.trim() || "";
   const oauth2Conn = getOwnerXConnection();
   const hasOAuth2Configured = Boolean(clientId && clientSecret);
-  const hasOAuth2Connected = Boolean(oauth2Conn?.accessToken);
+  const hasOAuth2Connected = Boolean(
+    oauth2Conn?.accessToken && (oauth2Conn.expiresAt > Date.now() + 5_000 || oauth2Conn.refreshToken)
+  );
   const hasOAuth1 = Boolean(apiKey && apiSecret && accessToken && accessTokenSecret);
   const hasOAuth2EnvToken = Boolean(accessToken && !apiSecret);
 
@@ -517,10 +705,12 @@ async function getValidXOAuth2AccessToken(): Promise<string | null> {
   const clientId = process.env["X_CLIENT_ID"]?.trim() || "";
   const clientSecret = process.env["X_CLIENT_SECRET"]?.trim() || "";
   if (!conn.refreshToken || !clientId || !clientSecret) {
-    return conn.accessToken;
+    return null;
   }
   try {
-    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const basicAuth = Buffer.from(
+      `${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`
+    ).toString("base64");
     const refreshRes = await fetch("https://api.x.com/2/oauth2/token", {
       method: "POST",
       headers: {
@@ -1071,10 +1261,14 @@ async function publishToX(input: {
       data?: { id?: string };
     };
     if (!tweetRes.ok || !tweetJson.data?.id) {
+      const rawErr = extractXError(tweetJson, `HTTP ${tweetRes.status}`);
+      const friendlyErr = /credit/i.test(rawErr)
+        ? "X rejected the post: your X Developer account is out of API credits. Top up credits in console.x.com / developer.x.com."
+        : `X rejected tweet: ${rawErr}`;
       return {
         platform: "x",
         published: false,
-        note: `X rejected tweet: ${extractXError(tweetJson, `HTTP ${tweetRes.status}`)}`,
+        note: friendlyErr,
       };
     }
 
@@ -1139,6 +1333,66 @@ function isSafePublicHttpsUrl(raw: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+// Resolve YouTube privacy from caption; defaults to "public" per owner preference.
+function resolveYouTubePrivacy(caption: string): "public" | "private" | "unlisted" {
+  const lower = (caption || "").toLowerCase();
+  if (/\b(as private|keep private|make .*private|upload.*private|set.*private)\b/.test(lower)) {
+    return "private";
+  }
+  if (/\b(as unlisted|keep unlisted|make .*unlisted|upload.*unlisted|set.*unlisted)\b/.test(lower)) {
+    return "unlisted";
+  }
+  return "public";
+}
+
+function formatYouTubePrivacyLabel(p: "public" | "private" | "unlisted"): string {
+  return p === "public" ? "Public" : p === "unlisted" ? "Unlisted" : "Private";
+}
+
+// Short-lived token-free HTTPS relay so Windsor (Threads/TikTok/Instagram/YouTube)
+// can fetch Telegram photos & videos without ever seeing TELEGRAM_BOT_TOKEN.
+interface TelegramRelayEntry {
+  fileId: string;
+  mediaType: "photo" | "video";
+  expiresAt: number;
+}
+const TELEGRAM_RELAY_TTL_MS = 15 * 60_000;
+const TELEGRAM_RELAY_MAX_ENTRIES = 64;
+const TELEGRAM_RELAY_TOKEN_RE = /^([A-Za-z0-9_-]{24,64})(?:\.(?:jpg|png|mp4|mov|webm))?$/;
+const telegramMediaRelay = new Map<string, TelegramRelayEntry>();
+
+function createTelegramRelayUrl(
+  fileId?: string,
+  mediaType?: "photo" | "video"
+): string | undefined {
+  if (!fileId || !TELEGRAM_FILE_ID_RE.test(fileId)) return undefined;
+  const baseUrl = getAppBaseUrl();
+  const safeBase = isSafePublicHttpsUrl(baseUrl);
+  if (!safeBase) return undefined;
+  // AI Studio dev URLs sit behind a private login proxy so Windsor cannot fetch them.
+  if (safeBase.includes("ais-dev-")) return undefined;
+
+  const now = Date.now();
+  for (const [k, v] of telegramMediaRelay.entries()) {
+    if (v.expiresAt <= now) telegramMediaRelay.delete(k);
+  }
+  while (telegramMediaRelay.size >= TELEGRAM_RELAY_MAX_ENTRIES) {
+    const oldest = telegramMediaRelay.keys().next().value;
+    if (!oldest) break;
+    telegramMediaRelay.delete(oldest);
+  }
+
+  const token = crypto.randomBytes(24).toString("base64url");
+  const resolvedType: "photo" | "video" = mediaType === "video" ? "video" : "photo";
+  telegramMediaRelay.set(token, {
+    fileId,
+    mediaType: resolvedType,
+    expiresAt: now + TELEGRAM_RELAY_TTL_MS,
+  });
+  const ext = resolvedType === "video" ? "mp4" : "jpg";
+  return `${safeBase.replace(/\/+$/, "")}/api/media/relay/${token}.${ext}`;
 }
 
 async function fetchWindsorAccounts(
@@ -1351,7 +1605,9 @@ async function publishViaWindsor(input: {
     };
   }
 
-  const safeMediaUrl = isSafePublicHttpsUrl(input.mediaUrl);
+  const safeMediaUrl =
+    isSafePublicHttpsUrl(input.mediaUrl) ||
+    createTelegramRelayUrl(input.fileId, input.mediaType);
 
   if (p === "threads") {
     if (safeMediaUrl) {
@@ -1374,7 +1630,7 @@ async function publishViaWindsor(input: {
       return {
         platform: p,
         published: false,
-        note: "Not posted — Threads via Windsor needs a direct public HTTPS media URL (we never expose your Telegram bot link). Post without media for text-only, or provide a public HTTPS link.",
+        note: "Not posted — send this from your public Render bot (https://pulsepoints.onrender.com) so Threads can safely fetch the media without exposing your Telegram token, or paste a public HTTPS link.",
       };
     }
     const res = await executeWindsorAction(
@@ -1395,11 +1651,20 @@ async function publishViaWindsor(input: {
   }
 
   if (p === "youtube") {
-    if (!safeMediaUrl || input.mediaType === "photo") {
+    const privacy = resolveYouTubePrivacy(input.caption);
+    const privacyLabel = formatYouTubePrivacyLabel(privacy);
+    if (input.mediaType === "photo") {
       return {
         platform: p,
         published: false,
-        note: "Not posted — YouTube via Windsor needs a direct public HTTPS video URL (uploaded as Private for your review).",
+        note: "Not posted — YouTube only accepts videos (not photos). Send a video file or public video link to post.",
+      };
+    }
+    if (!safeMediaUrl) {
+      return {
+        platform: p,
+        published: false,
+        note: `Not posted — send a video file via your public Render bot or a public HTTPS video link (will upload as ${privacyLabel}).`,
       };
     }
     const title = input.caption.split("\n")[0]?.trim().slice(0, 100) || "PulsePilot Video";
@@ -1411,7 +1676,7 @@ async function publishViaWindsor(input: {
         video_url: safeMediaUrl,
         title,
         description: input.caption.slice(0, 5000),
-        privacy_status: "private",
+        privacy_status: privacy,
         made_for_kids: false,
       },
       apiKey
@@ -1421,7 +1686,7 @@ async function publishViaWindsor(input: {
       published: res.ok,
       externalId: res.externalId,
       note: res.ok
-        ? `Uploaded to YouTube (${account.name}) as Private via Windsor.ai.`
+        ? `Uploaded to YouTube (${account.name}) as ${privacyLabel} via Windsor.ai.`
         : `YouTube upload failed: ${res.message}`,
     };
   }
@@ -1431,7 +1696,10 @@ async function publishViaWindsor(input: {
       return {
         platform: p,
         published: false,
-        note: "Not posted — TikTok via Windsor supports video posts from a direct public HTTPS video link (.mp4/.mov/.webm).",
+        note:
+          input.mediaType === "photo"
+            ? "Not posted — TikTok via Windsor accepts videos (not photos). Send a video file or video link to post."
+            : "Not posted — send a video file via your public Render bot or a public HTTPS video link (.mp4/.mov/.webm).",
       };
     }
     const res = await executeWindsorAction(
@@ -1540,6 +1808,14 @@ async function publishToYouTubeDirect(input: {
     }
   }
 
+  if (input.mediaType === "photo") {
+    return {
+      platform: "youtube",
+      published: false,
+      note: "Not posted — YouTube only accepts videos (not photos). Send a video file or video link to upload.",
+    };
+  }
+
   if (!videoBuffer) {
     return {
       platform: "youtube",
@@ -1547,6 +1823,9 @@ async function publishToYouTubeDirect(input: {
       note: "Not posted — attach a video file (from Telegram) or a public HTTPS video link (max 25 MB) to upload directly to YouTube.",
     };
   }
+
+  const privacy = resolveYouTubePrivacy(input.caption);
+  const privacyLabel = formatYouTubePrivacyLabel(privacy);
 
   try {
     const title = input.caption.split("\n")[0]?.trim().slice(0, 100) || "PulsePilot Video";
@@ -1562,7 +1841,7 @@ async function publishToYouTubeDirect(input: {
         },
         body: JSON.stringify({
           snippet: { title, description: input.caption.slice(0, 5000), categoryId: "22" },
-          status: { privacyStatus: "private", selfDeclaredMadeForKids: false },
+          status: { privacyStatus: privacy, selfDeclaredMadeForKids: false },
         }),
       }
     );
@@ -1601,7 +1880,7 @@ async function publishToYouTubeDirect(input: {
       platform: "youtube",
       published: true,
       externalId: putData.id,
-      note: `Uploaded directly to YouTube${conn?.channelTitle ? ` (${conn.channelTitle})` : ""} as Private for review.`,
+      note: `Uploaded directly to YouTube${conn?.channelTitle ? ` (${conn.channelTitle})` : ""} as ${privacyLabel}: https://youtu.be/${putData.id}`,
     };
   } catch (err) {
     return {
@@ -1673,6 +1952,42 @@ app.use((req, res, next) => {
   next();
 });
 
+// Temporary token-free media relay so Windsor can fetch Telegram photos/videos safely
+app.get("/api/media/relay/:tokenAndExt", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  const raw = typeof req.params.tokenAndExt === "string" ? req.params.tokenAndExt : "";
+  const match = raw.match(TELEGRAM_RELAY_TOKEN_RE);
+  if (!match) {
+    res.status(404).end();
+    return;
+  }
+  const entry = telegramMediaRelay.get(match[1]);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    telegramMediaRelay.delete(match[1]);
+    res.status(404).end();
+    return;
+  }
+  try {
+    const media = await downloadTelegramMedia(entry.fileId);
+    if (!media) {
+      res.status(404).end();
+      return;
+    }
+    const safeMime =
+      media.mimeType.startsWith("image/") || media.mimeType.startsWith("video/")
+        ? media.mimeType.split(";")[0].trim()
+        : entry.mediaType === "video"
+        ? "video/mp4"
+        : "image/jpeg";
+    res.setHeader("Content-Type", safeMime);
+    res.setHeader("Content-Length", String(media.buffer.length));
+    res.status(200).send(media.buffer);
+  } catch {
+    res.status(502).end();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 1. System Status & Integrations Overview (presence flags only, never values)
 // ---------------------------------------------------------------------------
@@ -1702,7 +2017,11 @@ const X_SESSION_COOKIE_BASE = {
   path: "/",
 };
 
-app.get("/api/auth/x/status", (_req, res) => {
+app.get("/api/auth/x/status", async (_req, res) => {
+  const existingX = getOwnerXConnection();
+  if (existingX && existingX.expiresAt <= Date.now() + 60_000 && existingX.refreshToken) {
+    await getValidXOAuth2AccessToken();
+  }
   const xState = getXCredentialState();
   const mode = xState.hasOAuth2Connected
     ? "oauth2"
@@ -1909,9 +2228,13 @@ app.post("/api/auth/x/disconnect", (req, res) => {
 // ---------------------------------------------------------------------------
 // 1c. YouTube OAuth 2.0 (PKCE) Popup Flow Routes
 // ---------------------------------------------------------------------------
-app.get("/api/auth/youtube/status", (_req, res) => {
+app.get("/api/auth/youtube/status", async (_req, res) => {
   const clientId = process.env["YOUTUBE_CLIENT_ID"]?.trim() || "";
   const clientSecret = process.env["YOUTUBE_CLIENT_SECRET"]?.trim() || "";
+  const existingYt = getOwnerYouTubeConnection();
+  if (existingYt && existingYt.expiresAt <= Date.now() + 60_000 && existingYt.refreshToken) {
+    await getValidYouTubeAccessToken();
+  }
   const conn = getOwnerYouTubeConnection();
   const missingSecrets: string[] = [];
   if (!clientId) missingSecrets.push("YOUTUBE_CLIENT_ID");
@@ -1919,7 +2242,7 @@ app.get("/api/auth/youtube/status", (_req, res) => {
 
   res.json({
     configured: Boolean(clientId && clientSecret),
-    connected: Boolean(conn?.accessToken),
+    connected: Boolean(conn?.accessToken && (conn.expiresAt > Date.now() + 5_000 || conn.refreshToken)),
     channelId: conn?.channelId || "",
     channelTitle: conn?.channelTitle || "",
     callbackUrl: getYouTubeRedirectUri(),
@@ -2064,6 +2387,147 @@ app.post("/api/auth/youtube/disconnect", (req, res) => {
   }
   setOwnerYouTubeConnection(null);
   res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 1c-bis. Encrypted OAuth Vault Sync/Restore (survives Render sleep/redeploy)
+// ---------------------------------------------------------------------------
+app.get("/api/auth/oauth/vault", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (req.headers.origin && !isAllowedXOrigin(req.headers.origin)) {
+    res.status(403).json({ error: "Forbidden origin" });
+    return;
+  }
+  const caller = await verifyFirebaseBearerToken(req);
+  if (!caller) {
+    res.status(401).json({ error: "Verified sign-in required." });
+    return;
+  }
+
+  let ytConn = getOwnerYouTubeConnection();
+  if (ytConn) {
+    if (!ytConn.ownerUid) {
+      ytConn = { ...ytConn, ownerUid: caller.uid };
+      setOwnerYouTubeConnection(ytConn);
+    } else if (ytConn.ownerUid !== caller.uid) {
+      ytConn = null;
+    }
+  }
+
+  let xConn = getOwnerXConnection();
+  if (xConn) {
+    if (!xConn.ownerUid) {
+      xConn = { ...xConn, ownerUid: caller.uid };
+      setOwnerXConnection(xConn);
+    } else if (xConn.ownerUid !== caller.uid) {
+      xConn = null;
+    }
+  }
+
+  res.json({
+    ok: true,
+    youtube: ytConn ? encryptOAuthBundle("youtube", ytConn) : null,
+    x: xConn ? encryptOAuthBundle("x", xConn) : null,
+  });
+});
+
+app.post("/api/auth/oauth/restore", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAllowedXOrigin(req.headers.origin)) {
+    res.status(403).json({ error: "Forbidden origin" });
+    return;
+  }
+  const caller = await verifyFirebaseBearerToken(req);
+  if (!caller) {
+    res.status(401).json({ error: "Verified sign-in required." });
+    return;
+  }
+
+  const youtubeCipher = typeof req.body?.youtube === "string" ? req.body.youtube : "";
+  const xCipher = typeof req.body?.x === "string" ? req.body.x : "";
+
+  const restored = { youtube: false, x: false };
+  const refreshed = { youtube: false, x: false };
+  const updatedVault: { youtube?: string | null; x?: string | null } = {};
+
+  if (youtubeCipher) {
+    const decodedYt = decryptOAuthBundle("youtube", youtubeCipher);
+    if (decodedYt && isValidYouTubeConnPayload(decodedYt)) {
+      if (!decodedYt.ownerUid || decodedYt.ownerUid === caller.uid) {
+        const currentYt = getOwnerYouTubeConnection();
+        const shouldRestore =
+          !currentYt ||
+          (!currentYt.ownerUid && decodedYt.connectedAt >= currentYt.connectedAt) ||
+          (currentYt.ownerUid === caller.uid && decodedYt.connectedAt > currentYt.connectedAt);
+        if (shouldRestore) {
+          const nextYt: YouTubeTokenConnection = { ...decodedYt, ownerUid: caller.uid };
+          setOwnerYouTubeConnection(nextYt);
+          restored.youtube = true;
+          if (nextYt.expiresAt <= Date.now() + 60_000 && nextYt.refreshToken) {
+            const fresh = await getValidYouTubeAccessToken();
+            if (fresh) {
+              refreshed.youtube = true;
+              const latestYt = getOwnerYouTubeConnection();
+              updatedVault.youtube = latestYt ? encryptOAuthBundle("youtube", latestYt) : null;
+            }
+          }
+          const finalYt = getOwnerYouTubeConnection();
+          if (finalYt?.accessToken) {
+            recordYouTubeOAuthAttempt(
+              "ok",
+              finalYt.channelTitle
+                ? `Restored channel: ${finalYt.channelTitle}`
+                : "Restored YouTube connection"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (xCipher) {
+    const decodedX = decryptOAuthBundle("x", xCipher);
+    if (decodedX && isValidXConnPayload(decodedX)) {
+      if (!decodedX.ownerUid || decodedX.ownerUid === caller.uid) {
+        const currentX = getOwnerXConnection();
+        const shouldRestore =
+          !currentX ||
+          (!currentX.ownerUid && decodedX.connectedAt >= currentX.connectedAt) ||
+          (currentX.ownerUid === caller.uid && decodedX.connectedAt > currentX.connectedAt);
+        if (shouldRestore) {
+          const nextX: XTokenConnection = { ...decodedX, ownerUid: caller.uid };
+          setOwnerXConnection(nextX);
+          restored.x = true;
+          if (nextX.expiresAt <= Date.now() + 60_000 && nextX.refreshToken) {
+            const fresh = await getValidXOAuth2AccessToken();
+            if (fresh) {
+              refreshed.x = true;
+              const latestX = getOwnerXConnection();
+              updatedVault.x = latestX ? encryptOAuthBundle("x", latestX) : null;
+            }
+          }
+          const finalX = getOwnerXConnection();
+          if (finalX?.accessToken) {
+            recordXOAuthAttempt(
+              "ok",
+              finalX.username ? `Restored as @${finalX.username}` : "Restored X connection"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const finalYt = getOwnerYouTubeConnection();
+  const finalX = getOwnerXConnection();
+  res.json({
+    ok: true,
+    restored,
+    refreshed,
+    youtubeConnected: Boolean(finalYt?.accessToken && (finalYt.expiresAt > Date.now() + 5_000 || finalYt.refreshToken)),
+    xConnected: Boolean(finalX?.accessToken && (finalX.expiresAt > Date.now() + 5_000 || finalX.refreshToken)),
+    updatedVault,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2927,11 +3391,17 @@ async function startTelegramPolling(): Promise<{ ok: boolean; error?: string }> 
 async function bootstrapTelegramSync() {
   if (!process.env.TELEGRAM_BOT_TOKEN?.trim()) return;
   try {
-    const [me, info] = await Promise.all([
-      telegramApi("getMe") as Promise<{ id?: number }>,
-      telegramApi("getWebhookInfo") as Promise<{ url?: string }>,
-    ]);
+    const me = (await telegramApi("getMe")) as { id?: number };
     if (me?.id) cachedBotSelfId = String(me.id);
+
+    // Avoid duplicate replies: never auto-poll from AI Studio dev preview or when explicitly disabled.
+    const appUrl = process.env.APP_URL?.trim() || "";
+    if (process.env.TELEGRAM_DISABLE_POLLING === "true" || appUrl.includes("ais-dev-")) {
+      console.log("Telegram auto-polling skipped on dev/disabled instance to prevent duplicate replies.");
+      return;
+    }
+
+    const info = (await telegramApi("getWebhookInfo")) as { url?: string };
     const url = info?.url || "";
     if (!url || url.includes("ais-dev-")) {
       await startTelegramPolling();

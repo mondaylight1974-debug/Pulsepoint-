@@ -294,5 +294,35 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if false;
     }
+
+    // 8. Owner-only encrypted OAuth token vault (stores server-side AES-256-GCM ciphertext only)
+    function isValidOAuthVault(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.ownerId) &&
+        data.youtubeCipher is string && data.youtubeCipher.size() <= 8192 &&
+        data.xCipher is string && data.xCipher.size() <= 8192 &&
+        data.updatedAt is timestamp;
+    }
+
+    match /oauthVault/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidOAuthVault(incoming()) &&
+        incoming().keys().hasAll(['ownerId', 'youtubeCipher', 'xCipher', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'youtubeCipher', 'xCipher', 'updatedAt']) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidOAuthVault(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['youtubeCipher', 'xCipher', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
+    }
   }
 }
