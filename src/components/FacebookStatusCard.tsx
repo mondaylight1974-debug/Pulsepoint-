@@ -25,13 +25,24 @@ interface FacebookStatus {
 export const FacebookStatusCard: React.FC = () => {
   const [status, setStatus] = useState<FacebookStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [windsorFbName, setWindsorFbName] = useState<string>('');
 
   async function loadStatus() {
     setLoading(true);
     try {
-      const res = await fetch('/api/facebook/status', { cache: 'no-store' });
+      const [res, windsorRes] = await Promise.all([
+        fetch('/api/facebook/status', { cache: 'no-store' }),
+        fetch('/api/windsor/status', { cache: 'no-store' }).catch(() => null),
+      ]);
       const data = (await res.json()) as FacebookStatus;
       setStatus(data);
+      if (windsorRes && windsorRes.ok) {
+        const w = (await windsorRes.json().catch(() => null)) as {
+          accounts?: { connector: string; name: string; id: string }[];
+        } | null;
+        const fb = w?.accounts?.find((a) => a.connector.toLowerCase() === 'facebook_organic');
+        setWindsorFbName(fb?.name || '');
+      }
     } catch {
       setStatus({
         configured: true,
@@ -47,7 +58,7 @@ export const FacebookStatusCard: React.FC = () => {
     void loadStatus();
   }, []);
 
-  const isHealthy = Boolean(status?.connected && status?.publishReady !== false);
+  const isHealthy = Boolean((status?.connected && status?.publishReady !== false) || windsorFbName);
 
   return (
     <div className="bg-[#FFFEFB] border border-[#E3DFD6] rounded-3xl p-6 space-y-3">
@@ -62,7 +73,9 @@ export const FacebookStatusCard: React.FC = () => {
             </h3>
             <p className="text-xs text-[#737B70]">
               {loading
-                ? 'Checking Facebook Graph API...'
+                ? 'Checking Facebook connection...'
+                : windsorFbName
+                ? `Connected via Windsor.ai (${windsorFbName}) · ready to post text, photos & videos`
                 : status?.connected
                 ? `${status.pageName || 'Facebook Page'}${status.tokenType ? ` · ${status.tokenType} token` : ''}${status.neverExpires ? ' · never expires' : status.expiresAt ? ` · expires ${new Date(status.expiresAt).toLocaleDateString()}` : ''}`
                 : status?.error || 'Not connected'}
@@ -80,7 +93,16 @@ export const FacebookStatusCard: React.FC = () => {
         </button>
       </div>
 
-      {!loading && status?.connected && (
+      {!loading && windsorFbName && (
+        <div className="flex items-center gap-2 bg-[#F9F7F2] rounded-xl px-3 py-2 text-xs">
+          <CheckCircle2 className="w-4 h-4 text-[#3E6436] shrink-0" />
+          <span className="text-[#1D241C] font-medium">
+            Publishing through Windsor.ai ({windsorFbName}) — direct Meta token is optional.
+          </span>
+        </div>
+      )}
+
+      {!loading && !windsorFbName && status?.connected && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
           <div className="flex items-center gap-2 bg-[#F9F7F2] rounded-xl px-3 py-2">
             {isHealthy ? (
@@ -109,10 +131,24 @@ export const FacebookStatusCard: React.FC = () => {
         </div>
       )}
 
-      {!loading && status?.error && (
-        <p role="alert" className="text-xs text-[#A6281A] bg-[#FDF1EF] border border-[#F2CFC9] rounded-xl px-3 py-2">
-          {status.error}
-        </p>
+      {!loading && !windsorFbName && status?.error && (
+        <div className="space-y-1.5 text-xs bg-[#FDF1EF] border border-[#F2CFC9] rounded-xl px-3 py-2.5">
+          <p role="alert" className="text-[#A6281A] font-medium">
+            {status.error}
+          </p>
+          <p className="text-[#5A6357]">
+            Easiest fix: connect your Facebook Page under <strong>Facebook Organic</strong> inside{' '}
+            <a
+              href="https://onboard.windsor.ai/"
+              target="_blank"
+              rel="noreferrer"
+              className="underline font-semibold text-[#1D241C]"
+            >
+              Windsor.ai
+            </a>{' '}
+            and tap <strong>Refresh Windsor</strong> below.
+          </p>
+        </div>
       )}
     </div>
   );

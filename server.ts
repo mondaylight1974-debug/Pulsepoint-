@@ -1589,6 +1589,7 @@ async function publishViaWindsor(input: {
     tiktok: "tiktok_organic",
     instagram: "instagram",
     linkedin: "linkedin_organic",
+    facebook: "facebook_organic",
   };
   const connector = connectorMap[p];
   if (!connector) return null;
@@ -1764,6 +1765,73 @@ async function publishViaWindsor(input: {
     };
   }
 
+  if (p === "facebook") {
+    if (safeMediaUrl && input.mediaType === "video") {
+      const title = input.caption.split("\n")[0]?.trim().slice(0, 100) || "PulsePilot Video";
+      const res = await executeWindsorAction(
+        "facebook_organic",
+        account.id,
+        "create_video_post",
+        {
+          video_url: safeMediaUrl,
+          title,
+          description: input.caption.slice(0, 63206),
+        },
+        apiKey
+      );
+      return {
+        platform: p,
+        published: res.ok,
+        externalId: res.externalId,
+        note: res.ok
+          ? `Live video on Facebook (${account.name}) via Windsor.ai.`
+          : `Facebook publish failed: ${res.message}`,
+      };
+    }
+    if (safeMediaUrl) {
+      const res = await executeWindsorAction(
+        "facebook_organic",
+        account.id,
+        "create_photo_post",
+        {
+          image_url: safeMediaUrl,
+          caption: input.caption.slice(0, 63206),
+        },
+        apiKey
+      );
+      return {
+        platform: p,
+        published: res.ok,
+        externalId: res.externalId,
+        note: res.ok
+          ? `Live photo on Facebook (${account.name}) via Windsor.ai.`
+          : `Facebook publish failed: ${res.message}`,
+      };
+    }
+    if (input.fileId) {
+      return {
+        platform: p,
+        published: false,
+        note: "Not posted — send this from your public Render bot (https://pulsepoints.onrender.com) so Facebook via Windsor can safely fetch the media.",
+      };
+    }
+    const res = await executeWindsorAction(
+      "facebook_organic",
+      account.id,
+      "create_post",
+      { message: input.caption.slice(0, 63206) },
+      apiKey
+    );
+    return {
+      platform: p,
+      published: res.ok,
+      externalId: res.externalId,
+      note: res.ok
+        ? `Live on Facebook (${account.name}) via Windsor.ai.`
+        : `Facebook publish failed: ${res.message}`,
+    };
+  }
+
   return null;
 }
 
@@ -1900,14 +1968,33 @@ async function publishToPlatform(input: {
 }): Promise<PublishResult> {
   const p = input.platform.toLowerCase().trim();
   if (p === "facebook") {
-    return publishToFacebook(input);
+    const directFb = await publishToFacebook(input);
+    if (directFb.published) return directFb;
+    const windsorFb = await publishViaWindsor({ ...input, platform: "facebook" });
+    if (windsorFb?.published) return windsorFb;
+    if (windsorFb) {
+      return {
+        platform: "facebook",
+        published: false,
+        note: `${windsorFb.note} (Direct token also failed: ${directFb.note})`,
+      };
+    }
+    return directFb;
   }
   if (p === "x" || p === "twitter") {
     return publishToX(input);
   }
   if (p === "youtube") {
     const directYt = await publishToYouTubeDirect(input);
-    if (directYt) return directYt;
+    if (directYt?.published) return directYt;
+    if (input.mediaType !== "photo") {
+      const windsorYt = await publishViaWindsor({ ...input, platform: "youtube" });
+      if (windsorYt?.published) return windsorYt;
+      if (directYt) return directYt;
+      if (windsorYt) return windsorYt;
+    } else if (directYt) {
+      return directYt;
+    }
   }
   if (["threads", "youtube", "tiktok", "instagram", "linkedin"].includes(p)) {
     const windsorResult = await publishViaWindsor({ ...input, platform: p });
@@ -3235,10 +3322,28 @@ Rules:
           : looksLikeImage
           ? "photo"
           : undefined;
-        const cleanedCaption = (parsed.caption || text)
-          .replace(/https:\/\/[^\s<>"]+/gi, "")
-          .trim()
-          .slice(0, 2200) || text.slice(0, 2200);
+        const refersToLastMedia = Boolean(
+          latestItem &&
+            !extractedMediaUrl &&
+            (/\b(it|this|that|there|same|video|photo|image|reel|repost|again|above|latest|what about|also post)\b/i.test(
+              text
+            ) ||
+              text.length <= 80)
+        );
+        const reuseCaption = Boolean(
+          refersToLastMedia &&
+            latestItem &&
+            (!parsed.caption?.trim() ||
+              /\b(what about|post it|post that|post this|send it|share it|there|also post)\b/i.test(
+                text
+              ))
+        );
+        const cleanedCaption = reuseCaption && latestItem
+          ? latestItem.caption.slice(0, 2200)
+          : (parsed.caption || text)
+              .replace(/https:\/\/[^\s<>"]+/gi, "")
+              .trim()
+              .slice(0, 2200) || text.slice(0, 2200);
         const chosenPlatforms = targets.length
           ? targets
           : parsed.intent === "post_all"
@@ -3251,10 +3356,14 @@ Rules:
               await publishToPlatform({
                 platform,
                 caption: cleanedCaption,
+                fileId: refersToLastMedia ? latestItem?.fileId : undefined,
                 mediaUrl: extractedMediaUrl,
-                mediaType: inferredMediaType,
+                mediaType: refersToLastMedia ? latestItem?.mediaType : inferredMediaType,
               })
             );
+          }
+          if (refersToLastMedia && latestItem && results.some((r) => r.published)) {
+            latestItem.status = "published";
           }
           publishReceiptBlocks.push(formatPublishReceiptLines(results));
         }
