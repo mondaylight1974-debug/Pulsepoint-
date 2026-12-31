@@ -125,12 +125,13 @@
     },
     "OAuthVault": {
       "title": "OAuthVault",
-      "description": "Server-encrypted AES-256-GCM OAuth token vault owned strictly by one verified user so YouTube and X stay connected across server restarts.",
+      "description": "Server-encrypted AES-256-GCM OAuth token vault owned strictly by one verified user so YouTube, X, and Facebook stay connected across server restarts.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "youtubeCipher": { "type": "string", "maxLength": 8192 },
         "xCipher": { "type": "string", "maxLength": 8192 },
+        "facebookCipher": { "type": "string", "maxLength": 8192 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "youtubeCipher", "xCipher", "updatedAt"]

@@ -1,6 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Loader2,
+  LogOut,
+  RefreshCw,
+} from 'lucide-react';
 import { PlatformIcon } from './PlatformIcon';
+import { auth } from '../lib/firebase';
+import { OAUTH_VAULT_RESTORED_EVENT, syncOAuthVaultToFirestore } from '../lib/oauthVault';
 
 interface FacebookStatus {
   configured: boolean;
@@ -20,18 +31,39 @@ interface FacebookStatus {
   publishReady?: boolean;
   error?: string;
   missingSecrets?: string[];
+  oauthConfigured?: boolean;
+  oauthConnected?: boolean;
+  callbackUrl?: string;
+  missingOAuthSecrets?: string[];
+  lastAttempt?: {
+    at: string;
+    outcome: 'ok' | 'error';
+    reason: string;
+  } | null;
 }
 
 export const FacebookStatusCard: React.FC = () => {
   const [status, setStatus] = useState<FacebookStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [connecting, setConnecting] = useState(false);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [windsorFbName, setWindsorFbName] = useState<string>('');
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
-  async function loadStatus() {
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const loadStatus = useCallback(async () => {
     setLoading(true);
     try {
       const [res, windsorRes] = await Promise.all([
-        fetch('/api/facebook/status', { cache: 'no-store' }),
+        fetch('/api/facebook/status', { credentials: 'include', cache: 'no-store' }),
         fetch('/api/windsor/status', { cache: 'no-store' }).catch(() => null),
       ]);
       const data = (await res.json()) as FacebookStatus;
@@ -52,13 +84,122 @@ export const FacebookStatusCard: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     void loadStatus();
-  }, []);
+    const onVaultRestored = () => {
+      void loadStatus();
+    };
+    window.addEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    return () => {
+      window.removeEventListener(OAUTH_VAULT_RESTORED_EVENT, onVaultRestored);
+    };
+  }, [loadStatus]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+      if (event.data?.provider && event.data.provider !== 'facebook') return;
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopPolling();
+        popupRef.current = null;
+        setConnecting(false);
+        setOauthError(null);
+        void syncOAuthVaultToFirestore(auth.currentUser).finally(() => {
+          void loadStatus();
+        });
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPolling();
+        popupRef.current = null;
+        setConnecting(false);
+        setOauthError(event.data?.error || 'Facebook connection failed.');
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPolling();
+    };
+  }, [loadStatus, stopPolling]);
+
+  async function handleConnect() {
+    setOauthError(null);
+    setConnecting(true);
+    try {
+      const res = await fetch('/api/auth/facebook/url', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Could not start Facebook connection.');
+      }
+      const popup = window.open(data.url, 'fb_oauth_popup', 'width=600,height=740');
+      if (!popup) {
+        setConnecting(false);
+        setOauthError('Please allow popups for this site to connect Facebook.');
+        return;
+      }
+      popupRef.current = popup;
+      stopPolling();
+      let tick = 0;
+      pollTimerRef.current = window.setInterval(() => {
+        tick += 1;
+        if (popup.closed) {
+          stopPolling();
+          popupRef.current = null;
+          setConnecting(false);
+          void loadStatus();
+          return;
+        }
+        if (tick % 4 === 0) {
+          void fetch('/api/facebook/status', { credentials: 'include', cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: FacebookStatus | null) => {
+              if (!d) return;
+              if (d.oauthConnected && d.publishReady) {
+                stopPolling();
+                popupRef.current = null;
+                setConnecting(false);
+                setOauthError(null);
+                setStatus(d);
+                void syncOAuthVaultToFirestore(auth.currentUser);
+              } else if (d.lastAttempt?.outcome === 'error') {
+                setOauthError(d.lastAttempt.reason);
+              }
+            })
+            .catch(() => {});
+        }
+      }, 500);
+    } catch (err) {
+      setConnecting(false);
+      setOauthError(err instanceof Error ? err.message : 'Could not connect Facebook.');
+    }
+  }
+
+  async function handleDisconnect() {
+    setOauthError(null);
+    setConnecting(true);
+    try {
+      const res = await fetch('/api/auth/facebook/disconnect', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Could not disconnect Facebook.');
+      await syncOAuthVaultToFirestore(auth.currentUser);
+      await loadStatus();
+    } catch (err) {
+      setOauthError(err instanceof Error ? err.message : 'Disconnect failed.');
+    } finally {
+      setConnecting(false);
+    }
+  }
 
   const isHealthy = Boolean((status?.connected && status?.publishReady !== false) || windsorFbName);
+  const callbackDisplay =
+    status?.callbackUrl || `${window.location.origin}/api/auth/facebook/callback`;
 
   return (
     <div className="bg-[#FFFEFB] border border-[#E3DFD6] rounded-3xl p-6 space-y-3">
@@ -69,7 +210,7 @@ export const FacebookStatusCard: React.FC = () => {
           </span>
           <div>
             <h3 className="font-display text-base font-semibold text-[#1D241C]">
-              Facebook Page Live Status
+              Facebook Page Publishing
             </h3>
             <p className="text-xs text-[#737B70]">
               {loading
@@ -82,22 +223,51 @@ export const FacebookStatusCard: React.FC = () => {
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadStatus()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#1D241C] bg-[#F3F0E8] hover:bg-[#E7E3D8] rounded-full transition-colors disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Verify Facebook
-        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadStatus()}
+            disabled={loading || connecting}
+            className="p-2 text-[#737B70] hover:text-[#1D241C] hover:bg-[#F3F0E8] rounded-full transition-colors disabled:opacity-50"
+            title="Refresh Facebook status"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+
+          {status?.oauthConnected ? (
+            <button
+              type="button"
+              onClick={() => void handleDisconnect()}
+              disabled={connecting}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#F3F0E8] hover:bg-[#E7E3D8] text-[#1D241C] text-xs font-semibold rounded-full transition-colors disabled:opacity-50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Disconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleConnect()}
+              disabled={connecting || loading || status?.oauthConfigured === false}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#1877F2] hover:bg-[#1465D0] text-white text-xs font-semibold rounded-full transition-colors disabled:opacity-50"
+            >
+              {connecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ExternalLink className="w-3.5 h-3.5" />
+              )}
+              {connecting ? 'Connecting...' : 'Connect Facebook'}
+            </button>
+          )}
+        </div>
       </div>
 
       {!loading && windsorFbName && (
         <div className="flex items-center gap-2 bg-[#F9F7F2] rounded-xl px-3 py-2 text-xs">
           <CheckCircle2 className="w-4 h-4 text-[#3E6436] shrink-0" />
           <span className="text-[#1D241C] font-medium">
-            Publishing through Windsor.ai ({windsorFbName}) — direct Meta token is optional.
+            Publishing through Windsor.ai ({windsorFbName}) — direct Meta login is optional.
           </span>
         </div>
       )}
@@ -131,22 +301,49 @@ export const FacebookStatusCard: React.FC = () => {
         </div>
       )}
 
-      {!loading && !windsorFbName && status?.error && (
+      {!loading && !isHealthy && (
+        <div className="bg-[#F9F7F2] border border-[#E3DFD6] rounded-2xl p-3.5 text-xs text-[#5A6357] space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="font-semibold text-[#1D241C]">
+              Valid OAuth Redirect URI for Meta Developers:
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(callbackDisplay).catch(() => {});
+                setCopiedUrl(true);
+                setTimeout(() => setCopiedUrl(false), 1600);
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#6F8464] hover:text-[#1D241C]"
+            >
+              {copiedUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedUrl ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <code className="block font-mono text-[11px] text-[#1D241C] break-all">
+            {callbackDisplay}
+          </code>
+          <p className="text-[11px] text-[#737B70]">
+            {status?.oauthConfigured === false
+              ? 'Add META_APP_ID and META_APP_SECRET in Environment / Secrets to enable 1-click Facebook login.'
+              : 'Tap Connect Facebook above and select your Facebook Page — PulsePilot saves a never-expiring Page token in your encrypted vault.'}
+          </p>
+        </div>
+      )}
+
+      {(oauthError || (!isHealthy && status?.lastAttempt?.outcome === 'error')) && (
+        <p
+          role="alert"
+          className="text-xs text-[#A6281A] bg-[#FDF1EF] border border-[#F2CFC9] rounded-xl px-3 py-2"
+        >
+          {oauthError || status?.lastAttempt?.reason}
+        </p>
+      )}
+
+      {!loading && !windsorFbName && !status?.oauthConnected && status?.error && !oauthError && (
         <div className="space-y-1.5 text-xs bg-[#FDF1EF] border border-[#F2CFC9] rounded-xl px-3 py-2.5">
           <p role="alert" className="text-[#A6281A] font-medium">
             {status.error}
-          </p>
-          <p className="text-[#5A6357]">
-            Easiest fix: connect your Facebook Page under <strong>Facebook Organic</strong> inside{' '}
-            <a
-              href="https://onboard.windsor.ai/"
-              target="_blank"
-              rel="noreferrer"
-              className="underline font-semibold text-[#1D241C]"
-            >
-              Windsor.ai
-            </a>{' '}
-            and tap <strong>Refresh Windsor</strong> below.
           </p>
         </div>
       )}

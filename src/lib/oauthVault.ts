@@ -8,15 +8,17 @@ interface VaultApiResponse {
   ok?: boolean;
   youtube?: string | null;
   x?: string | null;
+  facebook?: string | null;
 }
 
 interface RestoreApiResponse {
   ok?: boolean;
-  restored?: { youtube: boolean; x: boolean };
-  refreshed?: { youtube: boolean; x: boolean };
+  restored?: { youtube: boolean; x: boolean; facebook?: boolean };
+  refreshed?: { youtube: boolean; x: boolean; facebook?: boolean };
   youtubeConnected?: boolean;
   xConnected?: boolean;
-  updatedVault?: { youtube?: string | null; x?: string | null };
+  facebookConnected?: boolean;
+  updatedVault?: { youtube?: string | null; x?: string | null; facebook?: string | null };
 }
 
 /**
@@ -37,8 +39,9 @@ export async function syncOAuthVaultToFirestore(user: User | null): Promise<void
     const data = (await res.json()) as VaultApiResponse;
     const youtubeCipher = typeof data.youtube === 'string' ? data.youtube : '';
     const xCipher = typeof data.x === 'string' ? data.x : '';
+    const facebookCipher = typeof data.facebook === 'string' ? data.facebook : '';
     const ref = doc(db, 'oauthVault', user.uid);
-    if (!youtubeCipher && !xCipher) {
+    if (!youtubeCipher && !xCipher && !facebookCipher) {
       await deleteDoc(ref).catch(() => {});
       return;
     }
@@ -46,6 +49,7 @@ export async function syncOAuthVaultToFirestore(user: User | null): Promise<void
       ownerId: user.uid,
       youtubeCipher,
       xCipher,
+      facebookCipher,
       updatedAt: serverTimestamp(),
     });
   } catch {
@@ -54,7 +58,7 @@ export async function syncOAuthVaultToFirestore(user: User | null): Promise<void
 }
 
 /**
- * Restores server-encrypted YouTube & X connections from Firestore back into
+ * Restores server-encrypted YouTube, X & Facebook connections from Firestore back into
  * the server after a Render sleep, restart, or redeploy — then notifies the UI.
  */
 export async function restoreOAuthVaultFromFirestore(user: User | null): Promise<void> {
@@ -63,10 +67,15 @@ export async function restoreOAuthVaultFromFirestore(user: User | null): Promise
     const ref = doc(db, 'oauthVault', user.uid);
     const snap = await getDoc(ref);
     if (!snap.exists()) return;
-    const stored = snap.data() as { youtubeCipher?: unknown; xCipher?: unknown };
+    const stored = snap.data() as {
+      youtubeCipher?: unknown;
+      xCipher?: unknown;
+      facebookCipher?: unknown;
+    };
     const youtube = typeof stored.youtubeCipher === 'string' ? stored.youtubeCipher : '';
     const x = typeof stored.xCipher === 'string' ? stored.xCipher : '';
-    if (!youtube && !x) return;
+    const facebook = typeof stored.facebookCipher === 'string' ? stored.facebookCipher : '';
+    if (!youtube && !x && !facebook) return;
 
     const idToken = await user.getIdToken();
     const res = await fetch('/api/auth/oauth/restore', {
@@ -76,7 +85,7 @@ export async function restoreOAuthVaultFromFirestore(user: User | null): Promise
         'Content-Type': 'application/json',
       },
       credentials: 'include',
-      body: JSON.stringify({ youtube, x }),
+      body: JSON.stringify({ youtube, x, facebook }),
     });
     if (!res.ok) return;
     const result = (await res.json()) as RestoreApiResponse;
@@ -89,20 +98,26 @@ export async function restoreOAuthVaultFromFirestore(user: User | null): Promise
       typeof result.updatedVault?.x === 'string'
         ? result.updatedVault.x
         : x;
+    const nextFacebook =
+      typeof result.updatedVault?.facebook === 'string'
+        ? result.updatedVault.facebook
+        : facebook;
 
     if (
       (result.refreshed?.youtube && nextYoutube !== youtube) ||
-      (result.refreshed?.x && nextX !== x)
+      (result.refreshed?.x && nextX !== x) ||
+      (result.refreshed?.facebook && nextFacebook !== facebook)
     ) {
       await setDoc(ref, {
         ownerId: user.uid,
         youtubeCipher: nextYoutube,
         xCipher: nextX,
+        facebookCipher: nextFacebook,
         updatedAt: serverTimestamp(),
       });
     }
 
-    if (result.restored?.youtube || result.restored?.x) {
+    if (result.restored?.youtube || result.restored?.x || result.restored?.facebook) {
       window.dispatchEvent(new Event(OAUTH_VAULT_RESTORED_EVENT));
     }
   } catch {

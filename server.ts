@@ -356,6 +356,96 @@ function getOwnerYouTubeConnection(): YouTubeTokenConnection | null {
   return ytGlobalStore.__ytOwnerConn ?? null;
 }
 
+// Facebook OAuth 2.0 (Page Token Exchange) State & Connection Store (anchored on globalThis)
+const FB_OAUTH_STATE_COOKIE = "fb_oauth_state_nonce";
+const FB_OAUTH_CALLBACK_PATH = "/api/auth/facebook/callback";
+const FB_OAUTH_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts";
+
+interface FacebookPageConnection {
+  ownerUid?: string;
+  pageId: string;
+  pageName: string;
+  pageAccessToken: string;
+  connectedAt: string;
+  neverExpires?: boolean;
+}
+
+interface FBPendingStateEntry {
+  nonceHash: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+const fbGlobalStore = globalThis as typeof globalThis & {
+  __fbPendingStates?: Map<string, FBPendingStateEntry>;
+  __fbOwnerConn?: FacebookPageConnection | null;
+  __fbLastOAuthAttempt?: { at: string; outcome: "ok" | "error"; reason: string } | null;
+};
+
+const fbPendingStates: Map<string, FBPendingStateEntry> =
+  fbGlobalStore.__fbPendingStates ?? new Map<string, FBPendingStateEntry>();
+fbGlobalStore.__fbPendingStates = fbPendingStates;
+
+function getFacebookRedirectUri(): string {
+  return `${getAppBaseUrl()}${FB_OAUTH_CALLBACK_PATH}`;
+}
+
+function getOwnerFacebookConnection(): FacebookPageConnection | null {
+  return fbGlobalStore.__fbOwnerConn ?? null;
+}
+
+function setOwnerFacebookConnection(conn: FacebookPageConnection | null) {
+  fbGlobalStore.__fbOwnerConn = conn;
+  persistEncryptedVaultToDisk();
+}
+
+function recordFacebookOAuthAttempt(outcome: "ok" | "error", reason: string) {
+  fbGlobalStore.__fbLastOAuthAttempt = {
+    at: new Date().toISOString(),
+    outcome,
+    reason: cleanText(reason, 280),
+  };
+}
+
+function createFacebookOAuthState(redirectUri: string): { state: string; nonce: string } {
+  const now = Date.now();
+  for (const [key, entry] of fbPendingStates.entries()) {
+    if (entry.expiresAt <= now) fbPendingStates.delete(key);
+  }
+  while (fbPendingStates.size >= 500) {
+    const oldest = fbPendingStates.keys().next().value;
+    if (!oldest) break;
+    fbPendingStates.delete(oldest);
+  }
+  const state = crypto.randomBytes(32).toString("hex");
+  const nonce = crypto.randomBytes(32).toString("hex");
+  fbPendingStates.set(state, {
+    nonceHash: crypto.createHash("sha256").update(nonce, "utf8").digest("hex"),
+    redirectUri,
+    expiresAt: now + 10 * 60 * 1000,
+  });
+  return { state, nonce };
+}
+
+function consumeFacebookOAuthState(
+  incomingState: string,
+  cookieNonce: string
+): { redirectUri: string } | null {
+  const entry = fbPendingStates.get(incomingState);
+  if (!entry) return null;
+  fbPendingStates.delete(incomingState);
+  if (entry.expiresAt <= Date.now()) return null;
+  const expected = Buffer.from(entry.nonceHash, "utf8");
+  const actual = Buffer.from(
+    crypto.createHash("sha256").update(cookieNonce, "utf8").digest("hex"),
+    "utf8"
+  );
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    return null;
+  }
+  return { redirectUri: entry.redirectUri };
+}
+
 function setOwnerYouTubeConnection(conn: YouTubeTokenConnection | null): void {
   ytGlobalStore.__ytOwnerConn = conn;
   persistEncryptedVaultToDisk();
@@ -506,19 +596,26 @@ function setOwnerXConnection(conn: XTokenConnection | null) {
 const OAUTH_VAULT_FILE = path.join(__dirname, ".data", "oauth_vault.json");
 const OAUTH_CIPHER_MAX_LEN = 8192;
 
-function getVaultEncryptionKey(provider: "youtube" | "x"): Buffer | null {
+function getVaultEncryptionKey(provider: "youtube" | "x" | "facebook"): Buffer | null {
   const master = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
   const providerSecret =
     provider === "youtube"
       ? process.env["YOUTUBE_CLIENT_SECRET"]?.trim()
+      : provider === "facebook"
+      ? process.env["META_APP_SECRET"]?.trim()
       : process.env["X_CLIENT_SECRET"]?.trim();
   const source = master || providerSecret;
   if (!source || source.length < 8) return null;
-  const info = provider === "youtube" ? "pulsepilot-oauth-yt-v1" : "pulsepilot-oauth-x-v1";
+  const info =
+    provider === "youtube"
+      ? "pulsepilot-oauth-yt-v1"
+      : provider === "facebook"
+      ? "pulsepilot-oauth-fb-v1"
+      : "pulsepilot-oauth-x-v1";
   return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(source, "utf8"), Buffer.alloc(0), Buffer.from(info, "utf8"), 32));
 }
 
-function encryptOAuthBundle(provider: "youtube" | "x", payload: object): string | null {
+function encryptOAuthBundle(provider: "youtube" | "x" | "facebook", payload: object): string | null {
   const key = getVaultEncryptionKey(provider);
   if (!key) return null;
   try {
@@ -533,7 +630,7 @@ function encryptOAuthBundle(provider: "youtube" | "x", payload: object): string 
 }
 
 function decryptOAuthBundle<T extends Record<string, unknown>>(
-  provider: "youtube" | "x",
+  provider: "youtube" | "x" | "facebook",
   blob: unknown
 ): T | null {
   if (typeof blob !== "string" || blob.length < 16 || blob.length > OAUTH_CIPHER_MAX_LEN) return null;
@@ -583,21 +680,34 @@ function isValidXConnPayload(p: Record<string, unknown>): p is XTokenConnection 
   );
 }
 
+function isValidFacebookConnPayload(p: Record<string, unknown>): p is FacebookPageConnection & Record<string, unknown> {
+  return (
+    typeof p.pageId === "string" &&
+    p.pageId.length > 0 &&
+    typeof p.pageName === "string" &&
+    typeof p.pageAccessToken === "string" &&
+    p.pageAccessToken.length > 0 &&
+    typeof p.connectedAt === "string"
+  );
+}
+
 function persistEncryptedVaultToDisk(): void {
   try {
     const dir = path.dirname(OAUTH_VAULT_FILE);
     const ytConn = ytGlobalStore.__ytOwnerConn ?? null;
     const xConn = xGlobalStore.__xOwnerConnection ?? null;
+    const fbConn = fbGlobalStore.__fbOwnerConn ?? null;
     const youtube = ytConn ? encryptOAuthBundle("youtube", ytConn) : null;
     const x = xConn ? encryptOAuthBundle("x", xConn) : null;
-    if (!youtube && !x) {
+    const facebook = fbConn ? encryptOAuthBundle("facebook", fbConn) : null;
+    if (!youtube && !x && !facebook) {
       if (fs.existsSync(OAUTH_VAULT_FILE)) fs.unlinkSync(OAUTH_VAULT_FILE);
       return;
     }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
       OAUTH_VAULT_FILE,
-      JSON.stringify({ youtube, x, updatedAt: new Date().toISOString() }),
+      JSON.stringify({ youtube, x, facebook, updatedAt: new Date().toISOString() }),
       { encoding: "utf8", mode: 0o600 }
     );
   } catch {
@@ -611,7 +721,7 @@ function loadEncryptedVaultFromDiskOnce(): void {
   try {
     if (!fs.existsSync(OAUTH_VAULT_FILE)) return;
     const raw = fs.readFileSync(OAUTH_VAULT_FILE, "utf8");
-    const parsed = JSON.parse(raw) as { youtube?: unknown; x?: unknown };
+    const parsed = JSON.parse(raw) as { youtube?: unknown; x?: unknown; facebook?: unknown };
     if (!ytGlobalStore.__ytOwnerConn && parsed.youtube) {
       const yt = decryptOAuthBundle("youtube", parsed.youtube);
       if (yt && isValidYouTubeConnPayload(yt)) {
@@ -622,6 +732,12 @@ function loadEncryptedVaultFromDiskOnce(): void {
       const x = decryptOAuthBundle("x", parsed.x);
       if (x && isValidXConnPayload(x)) {
         xGlobalStore.__xOwnerConnection = x;
+      }
+    }
+    if (!fbGlobalStore.__fbOwnerConn && parsed.facebook) {
+      const fb = decryptOAuthBundle("facebook", parsed.facebook);
+      if (fb && isValidFacebookConnPayload(fb)) {
+        fbGlobalStore.__fbOwnerConn = fb;
       }
     }
   } catch {
@@ -1200,9 +1316,50 @@ function redactSecrets(s: string, secrets: string[]): string {
 }
 
 async function resolveFacebookPageCredentials(): Promise<ResolvedFacebookPage | null> {
-  const configuredToken = process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
-  const configuredPageId = process.env["META_PAGE_ID"]?.trim() || "";
+  const oauthConn = getOwnerFacebookConnection();
+  const configuredToken =
+    oauthConn?.pageAccessToken || process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
+  const configuredPageId =
+    oauthConn?.pageId || process.env["META_PAGE_ID"]?.trim() || "";
+  const metaAppId = process.env["META_APP_ID"]?.trim() || "";
   if (!configuredToken || !configuredPageId) return null;
+
+  // Catch common misconfiguration: META_PAGE_ID set to META_APP_ID instead of a Page ID.
+  if (!oauthConn && metaAppId && configuredPageId === metaAppId) {
+    try {
+      const acctRes = await fetch(
+        `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,category&access_token=${encodeURIComponent(configuredToken)}`
+      );
+      const acctJson = (await acctRes.json().catch(() => ({}))) as {
+        data?: { id?: string; name?: string; access_token?: string }[];
+      };
+      const pages = Array.isArray(acctJson.data)
+        ? acctJson.data.filter((p) => p?.id && p?.access_token)
+        : [];
+      if (pages.length > 0) {
+        const matched = pages[0];
+        return {
+          ok: true,
+          pageId: matched.id!,
+          pageToken: matched.access_token!,
+          configuredToken,
+          pageName: matched.name || "",
+          autoResolved: true,
+        };
+      }
+    } catch {
+      // Fall through to clear guidance below
+    }
+    return {
+      ok: false,
+      pageId: configuredPageId,
+      pageToken: configuredToken,
+      configuredToken,
+      errorCode: 100,
+      error:
+        "META_PAGE_ID is currently set to your Facebook App ID, not a Page ID. Tap Connect Facebook above so PulsePilot automatically grabs your real Facebook Page ID and a never-expiring Page token.",
+    };
+  }
 
   const pageRes = await fetch(
     `https://graph.facebook.com/v21.0/${encodeURIComponent(configuredPageId)}?fields=id,name,username,fan_count,link&access_token=${encodeURIComponent(configuredToken)}`
@@ -2877,10 +3034,21 @@ app.get("/api/auth/oauth/vault", async (req, res) => {
     }
   }
 
+  let fbConn = getOwnerFacebookConnection();
+  if (fbConn) {
+    if (!fbConn.ownerUid) {
+      fbConn = { ...fbConn, ownerUid: caller.uid };
+      setOwnerFacebookConnection(fbConn);
+    } else if (fbConn.ownerUid !== caller.uid) {
+      fbConn = null;
+    }
+  }
+
   res.json({
     ok: true,
     youtube: ytConn ? encryptOAuthBundle("youtube", ytConn) : null,
     x: xConn ? encryptOAuthBundle("x", xConn) : null,
+    facebook: fbConn ? encryptOAuthBundle("facebook", fbConn) : null,
   });
 });
 
@@ -2898,10 +3066,11 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
 
   const youtubeCipher = typeof req.body?.youtube === "string" ? req.body.youtube : "";
   const xCipher = typeof req.body?.x === "string" ? req.body.x : "";
+  const facebookCipher = typeof req.body?.facebook === "string" ? req.body.facebook : "";
 
-  const restored = { youtube: false, x: false };
-  const refreshed = { youtube: false, x: false };
-  const updatedVault: { youtube?: string | null; x?: string | null } = {};
+  const restored = { youtube: false, x: false, facebook: false };
+  const refreshed = { youtube: false, x: false, facebook: false };
+  const updatedVault: { youtube?: string | null; x?: string | null; facebook?: string | null } = {};
 
   if (youtubeCipher) {
     const decodedYt = decryptOAuthBundle("youtube", youtubeCipher);
@@ -2971,24 +3140,222 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
     }
   }
 
+  if (facebookCipher) {
+    const decodedFb = decryptOAuthBundle("facebook", facebookCipher);
+    if (decodedFb && isValidFacebookConnPayload(decodedFb)) {
+      if (!decodedFb.ownerUid || decodedFb.ownerUid === caller.uid) {
+        const currentFb = getOwnerFacebookConnection();
+        const shouldRestore =
+          !currentFb ||
+          (!currentFb.ownerUid && decodedFb.connectedAt >= currentFb.connectedAt) ||
+          (currentFb.ownerUid === caller.uid && decodedFb.connectedAt > currentFb.connectedAt);
+        if (shouldRestore) {
+          const nextFb: FacebookPageConnection = { ...decodedFb, ownerUid: caller.uid };
+          setOwnerFacebookConnection(nextFb);
+          restored.facebook = true;
+          recordFacebookOAuthAttempt(
+            "ok",
+            nextFb.pageName ? `Restored Page: ${nextFb.pageName}` : "Restored Facebook Page"
+          );
+        }
+      }
+    }
+  }
+
   const finalYt = getOwnerYouTubeConnection();
   const finalX = getOwnerXConnection();
+  const finalFb = getOwnerFacebookConnection();
   res.json({
     ok: true,
     restored,
     refreshed,
     youtubeConnected: Boolean(finalYt?.accessToken && (finalYt.expiresAt > Date.now() + 5_000 || finalYt.refreshToken)),
     xConnected: Boolean(finalX?.accessToken && (finalX.expiresAt > Date.now() + 5_000 || finalX.refreshToken)),
+    facebookConnected: Boolean(finalFb?.pageAccessToken && finalFb?.pageId),
     updatedVault,
   });
+});
+
+// ---------------------------------------------------------------------------
+// 1c-ter. Facebook OAuth 2.0 (1-click Page Token Exchange) Routes
+// ---------------------------------------------------------------------------
+app.get("/api/auth/facebook/url", (_req, res) => {
+  const appId = process.env["META_APP_ID"]?.trim() || "";
+  const appSecret = process.env["META_APP_SECRET"]?.trim() || "";
+  if (!appId || !appSecret) {
+    res.status(400).json({
+      error: "Add META_APP_ID and META_APP_SECRET in Environment / Secrets first.",
+    });
+    return;
+  }
+
+  const redirectUri = getFacebookRedirectUri();
+  const { state, nonce } = createFacebookOAuthState(redirectUri);
+  res.cookie(FB_OAUTH_STATE_COOKIE, nonce, {
+    ...X_STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({
+    client_id: appId,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    scope: FB_OAUTH_SCOPES,
+    state,
+  });
+  res.json({
+    url: `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`,
+    redirectUri,
+  });
+});
+
+app.get([FB_OAUTH_CALLBACK_PATH, `${FB_OAUTH_CALLBACK_PATH}/`], async (req, res) => {
+  const cookies = parseRequestCookies(req.headers.cookie);
+  const error = typeof req.query["error"] === "string" ? req.query["error"] : undefined;
+  const errorDesc =
+    typeof req.query["error_description"] === "string"
+      ? req.query["error_description"]
+      : undefined;
+  const code = typeof req.query["code"] === "string" ? req.query["code"] : undefined;
+  const state = typeof req.query["state"] === "string" ? req.query["state"] : undefined;
+  const stateNonce = cookies[FB_OAUTH_STATE_COOKIE];
+
+  res.clearCookie(FB_OAUTH_STATE_COOKIE, X_STATE_COOKIE_BASE);
+
+  if (error) {
+    const reason = cleanText(errorDesc || `Facebook returned error: ${error}`, 260);
+    recordFacebookOAuthAttempt("error", reason);
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, reason, "Facebook"));
+    return;
+  }
+  if (!code || !state || !stateNonce) {
+    const reason = "Missing authorization code or security cookie — please tap Connect Facebook again.";
+    recordFacebookOAuthAttempt("error", reason);
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, reason, "Facebook"));
+    return;
+  }
+  const consumed = consumeFacebookOAuthState(state, stateNonce);
+  if (!consumed) {
+    const reason = "Facebook login session expired — please tap Connect Facebook again.";
+    recordFacebookOAuthAttempt("error", reason);
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, reason, "Facebook"));
+    return;
+  }
+
+  const appId = process.env["META_APP_ID"]?.trim() || "";
+  const appSecret = process.env["META_APP_SECRET"]?.trim() || "";
+  let shortToken = "";
+  let longToken = "";
+  try {
+    // 1. Exchange authorization code -> short-lived user token
+    const tokenParams = new URLSearchParams({
+      client_id: appId,
+      client_secret: appSecret,
+      redirect_uri: consumed.redirectUri,
+      code,
+    });
+    const tokenRes = await fetch(
+      `https://graph.facebook.com/v21.0/oauth/access_token?${tokenParams.toString()}`
+    );
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+      access_token?: string;
+      error?: { message?: string };
+    };
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      throw new Error(
+        cleanText(tokenJson.error?.message || `Facebook token exchange failed (${tokenRes.status})`, 240)
+      );
+    }
+    shortToken = tokenJson.access_token;
+
+    // 2. Upgrade short-lived user token -> long-lived user token (so Page tokens never expire)
+    const exchangeParams = new URLSearchParams({
+      grant_type: "fb_exchange_token",
+      client_id: appId,
+      client_secret: appSecret,
+      fb_exchange_token: shortToken,
+    });
+    const longRes = await fetch(
+      `https://graph.facebook.com/v21.0/oauth/access_token?${exchangeParams.toString()}`
+    );
+    const longJson = (await longRes.json().catch(() => ({}))) as {
+      access_token?: string;
+    };
+    longToken = longRes.ok && longJson.access_token ? longJson.access_token : shortToken;
+
+    // 3. Fetch Pages managed by this user (returns permanent Page Access Tokens)
+    const acctRes = await fetch(
+      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,category&access_token=${encodeURIComponent(longToken)}`
+    );
+    const acctJson = (await acctRes.json().catch(() => ({}))) as {
+      data?: { id?: string; name?: string; access_token?: string }[];
+      error?: { message?: string };
+    };
+    const pages = Array.isArray(acctJson.data)
+      ? acctJson.data.filter((p) => p?.id && p?.access_token)
+      : [];
+
+    if (pages.length === 0) {
+      const reason = acctJson.error?.message
+        ? redactSecrets(cleanText(acctJson.error.message, 220), [shortToken, longToken])
+        : "Facebook login worked, but no Facebook Page was found or selected. Please make sure you own a Facebook Page (not just a personal profile) and tick it in the permission screen.";
+      recordFacebookOAuthAttempt("error", reason);
+      res.status(400).type("html").send(renderOAuthCallbackHtml(false, reason, "Facebook"));
+      return;
+    }
+
+    const preferredId = process.env["META_PAGE_ID"]?.trim() || "";
+    const chosen = pages.find((p) => p.id === preferredId) || pages[0];
+
+    setOwnerFacebookConnection({
+      pageId: chosen.id!,
+      pageName: chosen.name || "Facebook Page",
+      pageAccessToken: chosen.access_token!,
+      connectedAt: new Date().toISOString(),
+      neverExpires: true,
+    });
+    recordFacebookOAuthAttempt("ok", `Connected Page: ${chosen.name || chosen.id}`);
+    res.type("html").send(renderOAuthCallbackHtml(true, undefined, "Facebook"));
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "Facebook login failed.";
+    const reason = redactSecrets(cleanText(rawMsg, 240), [shortToken, longToken, appSecret]);
+    recordFacebookOAuthAttempt("error", reason);
+    res.status(500).type("html").send(renderOAuthCallbackHtml(false, reason, "Facebook"));
+  }
+});
+
+app.post("/api/auth/facebook/disconnect", (req, res) => {
+  if (!isAllowedXOrigin(req.headers.origin)) {
+    res.status(403).json({ error: "Forbidden origin" });
+    return;
+  }
+  setOwnerFacebookConnection(null);
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
 // 1d. Facebook Page Live Read-Only Health Check (never posts, never leaks token)
 // ---------------------------------------------------------------------------
 app.get("/api/facebook/status", async (_req, res) => {
-  const configuredToken = process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
-  const configuredPageId = process.env["META_PAGE_ID"]?.trim() || "";
+  const oauthAppId = process.env["META_APP_ID"]?.trim() || "";
+  const oauthAppSecret = process.env["META_APP_SECRET"]?.trim() || "";
+  const oauthConfigured = Boolean(oauthAppId && oauthAppSecret);
+  const missingOAuthSecrets: string[] = [];
+  if (!oauthAppId) missingOAuthSecrets.push("META_APP_ID");
+  if (!oauthAppSecret) missingOAuthSecrets.push("META_APP_SECRET");
+  const oauthConn = getOwnerFacebookConnection();
+  const oauthMeta = {
+    oauthConfigured,
+    oauthConnected: Boolean(oauthConn?.pageAccessToken && oauthConn?.pageId),
+    callbackUrl: getFacebookRedirectUri(),
+    missingOAuthSecrets,
+    lastAttempt: fbGlobalStore.__fbLastOAuthAttempt || null,
+  };
+
+  const configuredToken =
+    oauthConn?.pageAccessToken || process.env["META_PAGE_ACCESS_TOKEN"]?.trim() || "";
+  const configuredPageId =
+    oauthConn?.pageId || process.env["META_PAGE_ID"]?.trim() || "";
   if (!configuredToken || !configuredPageId) {
     const missing: string[] = [];
     if (!configuredToken) missing.push("META_PAGE_ACCESS_TOKEN");
@@ -2997,7 +3364,10 @@ app.get("/api/facebook/status", async (_req, res) => {
       configured: false,
       connected: false,
       missingSecrets: missing,
-      error: `Missing ${missing.join(" and ")} in Settings > Secrets.`,
+      error: oauthConfigured
+        ? "Tap Connect Facebook to link your Facebook Page in one click."
+        : `Missing ${missing.join(" and ")} in Settings > Secrets.`,
+      ...oauthMeta,
     });
   }
 
@@ -3011,6 +3381,7 @@ app.get("/api/facebook/status", async (_req, res) => {
         pageName: resolved?.pageName || undefined,
         error: resolved?.error || "Could not verify Facebook Page credentials.",
         errorCode: resolved?.errorCode,
+        ...oauthMeta,
       });
     }
 
@@ -3066,7 +3437,7 @@ app.get("/api/facebook/status", async (_req, res) => {
           username: resolved.username || "",
           fanCount: resolved.fanCount,
           link: resolved.link || "",
-          autoResolved: Boolean(resolved.autoResolved),
+          autoResolved: Boolean(resolved.autoResolved || oauthMeta.oauthConnected),
           tokenType: debugJson.data.type || "",
           expiresAt:
             typeof debugJson.data.expires_at === "number" && debugJson.data.expires_at > 0
@@ -3078,6 +3449,7 @@ app.get("/api/facebook/status", async (_req, res) => {
           grantedScopes,
           missingScopes,
           publishReady: missingScopes.length === 0,
+          ...oauthMeta,
         });
       }
     } catch {
@@ -3092,10 +3464,11 @@ app.get("/api/facebook/status", async (_req, res) => {
       username: resolved.username || "",
       fanCount: resolved.fanCount,
       link: resolved.link || "",
-      autoResolved: Boolean(resolved.autoResolved),
+      autoResolved: Boolean(resolved.autoResolved || oauthMeta.oauthConnected),
       canReadPosts,
       postsCheckError: postsCheckError || undefined,
       publishReady: canReadPosts,
+      ...oauthMeta,
     });
   } catch (err) {
     return res.status(502).json({
@@ -3106,6 +3479,7 @@ app.get("/api/facebook/status", async (_req, res) => {
         err instanceof Error ? err.message : "Could not reach Facebook Graph API.",
         [configuredToken]
       ),
+      ...oauthMeta,
     });
   }
 });
