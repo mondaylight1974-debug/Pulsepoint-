@@ -303,6 +303,7 @@ service cloud.firestore {
         data.youtubeCipher is string && data.youtubeCipher.size() <= 8192 &&
         data.xCipher is string && data.xCipher.size() <= 8192 &&
         (!('facebookCipher' in data) || (data.facebookCipher is string && data.facebookCipher.size() <= 8192)) &&
+        (!('tiktokCipher' in data) || (data.tiktokCipher is string && data.tiktokCipher.size() <= 8192)) &&
         data.updatedAt is timestamp;
     }
 
@@ -314,7 +315,7 @@ service cloud.firestore {
         userId == request.auth.uid &&
         isValidOAuthVault(incoming()) &&
         incoming().keys().hasAll(['ownerId', 'youtubeCipher', 'xCipher', 'updatedAt']) &&
-        incoming().keys().hasOnly(['ownerId', 'youtubeCipher', 'xCipher', 'facebookCipher', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'youtubeCipher', 'xCipher', 'facebookCipher', 'tiktokCipher', 'updatedAt']) &&
         incoming().updatedAt == request.time;
       allow update: if isVerified() &&
         isValidId(userId) &&
@@ -322,7 +323,7 @@ service cloud.firestore {
         isValidOAuthVault(incoming()) &&
         incoming().ownerId == existing().ownerId &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['youtubeCipher', 'xCipher', 'facebookCipher', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['youtubeCipher', 'xCipher', 'facebookCipher', 'tiktokCipher', 'updatedAt']);
       allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
     }
   }

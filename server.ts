@@ -446,6 +446,147 @@ function consumeFacebookOAuthState(
   return { redirectUri: entry.redirectUri };
 }
 
+// TikTok OAuth 2.0 (Login Kit v2 + Content Posting API v2) State & Connection Store
+const TT_OAUTH_STATE_COOKIE = "tt_oauth_state_nonce";
+const TT_OAUTH_CALLBACK_PATH = "/api/auth/tiktok/callback";
+const TT_OAUTH_SCOPES = "user.info.basic,video.publish,video.upload";
+
+interface TikTokTokenConnection {
+  ownerUid?: string;
+  openId: string;
+  username: string;
+  displayName: string;
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  connectedAt: string;
+}
+
+interface TTPendingStateEntry {
+  nonceHash: string;
+  codeVerifier: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+const ttGlobalStore = globalThis as typeof globalThis & {
+  __ttPendingStates?: Map<string, TTPendingStateEntry>;
+  __ttOwnerConn?: TikTokTokenConnection | null;
+  __ttLastOAuthAttempt?: { at: string; outcome: "ok" | "error"; reason: string } | null;
+};
+
+const ttPendingStates: Map<string, TTPendingStateEntry> =
+  ttGlobalStore.__ttPendingStates ?? new Map<string, TTPendingStateEntry>();
+ttGlobalStore.__ttPendingStates = ttPendingStates;
+
+function getTikTokRedirectUri(): string {
+  return `${getAppBaseUrl()}${TT_OAUTH_CALLBACK_PATH}`;
+}
+
+function getOwnerTikTokConnection(): TikTokTokenConnection | null {
+  return ttGlobalStore.__ttOwnerConn ?? null;
+}
+
+function setOwnerTikTokConnection(conn: TikTokTokenConnection | null): void {
+  ttGlobalStore.__ttOwnerConn = conn;
+  persistEncryptedVaultToDisk();
+}
+
+function recordTikTokOAuthAttempt(outcome: "ok" | "error", reason: string): void {
+  ttGlobalStore.__ttLastOAuthAttempt = {
+    at: new Date().toISOString(),
+    outcome,
+    reason: cleanText(reason, 280),
+  };
+}
+
+function createTikTokOAuthState(redirectUri: string): {
+  state: string;
+  nonce: string;
+  codeChallenge: string;
+} {
+  const now = Date.now();
+  for (const [key, entry] of ttPendingStates.entries()) {
+    if (entry.expiresAt <= now) ttPendingStates.delete(key);
+  }
+  while (ttPendingStates.size >= 500) {
+    const oldest = ttPendingStates.keys().next().value;
+    if (!oldest) break;
+    ttPendingStates.delete(oldest);
+  }
+  const state = crypto.randomBytes(32).toString("hex");
+  const nonce = crypto.randomBytes(32).toString("hex");
+  const codeVerifier = crypto.randomBytes(32).toString("hex");
+  // TikTok OAuth v2 PKCE specifies hex-encoded SHA-256 code_challenge.
+  const codeChallenge = crypto.createHash("sha256").update(codeVerifier, "utf8").digest("hex");
+  ttPendingStates.set(state, {
+    nonceHash: crypto.createHash("sha256").update(nonce, "utf8").digest("hex"),
+    codeVerifier,
+    redirectUri,
+    expiresAt: now + 10 * 60 * 1000,
+  });
+  return { state, nonce, codeChallenge };
+}
+
+function consumeTikTokOAuthState(
+  incomingState: string,
+  cookieNonce: string
+): { codeVerifier: string; redirectUri: string } | null {
+  const entry = ttPendingStates.get(incomingState);
+  if (!entry) return null;
+  ttPendingStates.delete(incomingState);
+  if (entry.expiresAt <= Date.now()) return null;
+  const expected = Buffer.from(entry.nonceHash, "utf8");
+  const actual = Buffer.from(
+    crypto.createHash("sha256").update(cookieNonce, "utf8").digest("hex"),
+    "utf8"
+  );
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    return null;
+  }
+  return { codeVerifier: entry.codeVerifier, redirectUri: entry.redirectUri };
+}
+
+async function getValidTikTokAccessToken(): Promise<string | null> {
+  const conn = getOwnerTikTokConnection();
+  if (!conn) return null;
+  if (conn.expiresAt > Date.now() + 60_000) return conn.accessToken;
+  const clientKey = process.env["TIKTOK_CLIENT_KEY"]?.trim() || "";
+  const clientSecret = process.env["TIKTOK_CLIENT_SECRET"]?.trim() || "";
+  if (!clientKey || !clientSecret || !conn.refreshToken) return null;
+  try {
+    const body = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      grant_type: "refresh_token",
+      refresh_token: conn.refreshToken,
+    });
+    const r = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+    const json = (await r.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      open_id?: string;
+    };
+    if (!r.ok || !json.access_token) return null;
+    const next: TikTokTokenConnection = {
+      ...conn,
+      accessToken: json.access_token,
+      refreshToken: json.refresh_token || conn.refreshToken,
+      openId: json.open_id || conn.openId,
+      expiresAt: Date.now() + (typeof json.expires_in === "number" ? json.expires_in : 86400) * 1000,
+    };
+    setOwnerTikTokConnection(next);
+    return next.accessToken;
+  } catch {
+    return null;
+  }
+}
+
 function setOwnerYouTubeConnection(conn: YouTubeTokenConnection | null): void {
   ytGlobalStore.__ytOwnerConn = conn;
   persistEncryptedVaultToDisk();
@@ -596,13 +737,15 @@ function setOwnerXConnection(conn: XTokenConnection | null) {
 const OAUTH_VAULT_FILE = path.join(__dirname, ".data", "oauth_vault.json");
 const OAUTH_CIPHER_MAX_LEN = 8192;
 
-function getVaultEncryptionKey(provider: "youtube" | "x" | "facebook"): Buffer | null {
+function getVaultEncryptionKey(provider: "youtube" | "x" | "facebook" | "tiktok"): Buffer | null {
   const master = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
   const providerSecret =
     provider === "youtube"
       ? process.env["YOUTUBE_CLIENT_SECRET"]?.trim()
       : provider === "facebook"
       ? process.env["META_APP_SECRET"]?.trim()
+      : provider === "tiktok"
+      ? process.env["TIKTOK_CLIENT_SECRET"]?.trim()
       : process.env["X_CLIENT_SECRET"]?.trim();
   const source = master || providerSecret;
   if (!source || source.length < 8) return null;
@@ -611,11 +754,16 @@ function getVaultEncryptionKey(provider: "youtube" | "x" | "facebook"): Buffer |
       ? "pulsepilot-oauth-yt-v1"
       : provider === "facebook"
       ? "pulsepilot-oauth-fb-v1"
+      : provider === "tiktok"
+      ? "pulsepilot-oauth-tt-v1"
       : "pulsepilot-oauth-x-v1";
   return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(source, "utf8"), Buffer.alloc(0), Buffer.from(info, "utf8"), 32));
 }
 
-function encryptOAuthBundle(provider: "youtube" | "x" | "facebook", payload: object): string | null {
+function encryptOAuthBundle(
+  provider: "youtube" | "x" | "facebook" | "tiktok",
+  payload: object
+): string | null {
   const key = getVaultEncryptionKey(provider);
   if (!key) return null;
   try {
@@ -630,7 +778,7 @@ function encryptOAuthBundle(provider: "youtube" | "x" | "facebook", payload: obj
 }
 
 function decryptOAuthBundle<T extends Record<string, unknown>>(
-  provider: "youtube" | "x" | "facebook",
+  provider: "youtube" | "x" | "facebook" | "tiktok",
   blob: unknown
 ): T | null {
   if (typeof blob !== "string" || blob.length < 16 || blob.length > OAUTH_CIPHER_MAX_LEN) return null;
@@ -691,23 +839,39 @@ function isValidFacebookConnPayload(p: Record<string, unknown>): p is FacebookPa
   );
 }
 
+function isValidTikTokConnPayload(p: Record<string, unknown>): p is TikTokTokenConnection & Record<string, unknown> {
+  return (
+    typeof p.accessToken === "string" &&
+    p.accessToken.length > 0 &&
+    typeof p.refreshToken === "string" &&
+    typeof p.expiresAt === "number" &&
+    Number.isFinite(p.expiresAt) &&
+    typeof p.openId === "string" &&
+    typeof p.username === "string" &&
+    typeof p.displayName === "string" &&
+    typeof p.connectedAt === "string"
+  );
+}
+
 function persistEncryptedVaultToDisk(): void {
   try {
     const dir = path.dirname(OAUTH_VAULT_FILE);
     const ytConn = ytGlobalStore.__ytOwnerConn ?? null;
     const xConn = xGlobalStore.__xOwnerConnection ?? null;
     const fbConn = fbGlobalStore.__fbOwnerConn ?? null;
+    const ttConn = ttGlobalStore.__ttOwnerConn ?? null;
     const youtube = ytConn ? encryptOAuthBundle("youtube", ytConn) : null;
     const x = xConn ? encryptOAuthBundle("x", xConn) : null;
     const facebook = fbConn ? encryptOAuthBundle("facebook", fbConn) : null;
-    if (!youtube && !x && !facebook) {
+    const tiktok = ttConn ? encryptOAuthBundle("tiktok", ttConn) : null;
+    if (!youtube && !x && !facebook && !tiktok) {
       if (fs.existsSync(OAUTH_VAULT_FILE)) fs.unlinkSync(OAUTH_VAULT_FILE);
       return;
     }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
       OAUTH_VAULT_FILE,
-      JSON.stringify({ youtube, x, facebook, updatedAt: new Date().toISOString() }),
+      JSON.stringify({ youtube, x, facebook, tiktok, updatedAt: new Date().toISOString() }),
       { encoding: "utf8", mode: 0o600 }
     );
   } catch {
@@ -721,7 +885,12 @@ function loadEncryptedVaultFromDiskOnce(): void {
   try {
     if (!fs.existsSync(OAUTH_VAULT_FILE)) return;
     const raw = fs.readFileSync(OAUTH_VAULT_FILE, "utf8");
-    const parsed = JSON.parse(raw) as { youtube?: unknown; x?: unknown; facebook?: unknown };
+    const parsed = JSON.parse(raw) as {
+      youtube?: unknown;
+      x?: unknown;
+      facebook?: unknown;
+      tiktok?: unknown;
+    };
     if (!ytGlobalStore.__ytOwnerConn && parsed.youtube) {
       const yt = decryptOAuthBundle("youtube", parsed.youtube);
       if (yt && isValidYouTubeConnPayload(yt)) {
@@ -738,6 +907,12 @@ function loadEncryptedVaultFromDiskOnce(): void {
       const fb = decryptOAuthBundle("facebook", parsed.facebook);
       if (fb && isValidFacebookConnPayload(fb)) {
         fbGlobalStore.__fbOwnerConn = fb;
+      }
+    }
+    if (!ttGlobalStore.__ttOwnerConn && parsed.tiktok) {
+      const tt = decryptOAuthBundle("tiktok", parsed.tiktok);
+      if (tt && isValidTikTokConnPayload(tt)) {
+        ttGlobalStore.__ttOwnerConn = tt;
       }
     }
   } catch {
@@ -1816,6 +1991,45 @@ function isSafePublicHttpsUrl(raw: unknown): string | undefined {
   }
 }
 
+const DIRECT_VIDEO_URL_RE = /\.(?:mp4|mov|webm)(?:$|[?#])/i;
+const DIRECT_IMAGE_URL_RE = /\.(?:jpe?g|png|webp)(?:$|[?#])/i;
+
+function extractDirectMediaUrlFromText(
+  raw: string
+): { url: string; mediaType: "photo" | "video" } | undefined {
+  if (!raw) return undefined;
+  const matches = raw.match(/https:\/\/[^\s<>")']+/gi);
+  if (!matches) return undefined;
+  for (const candidate of matches) {
+    const cleaned = candidate.replace(/[.,;:!?]+$/, "");
+    const safe = isSafePublicHttpsUrl(cleaned);
+    if (!safe) continue;
+    if (DIRECT_VIDEO_URL_RE.test(safe)) return { url: safe, mediaType: "video" };
+    if (DIRECT_IMAGE_URL_RE.test(safe)) return { url: safe, mediaType: "photo" };
+  }
+  return undefined;
+}
+
+function inferMediaTypeFromUrl(url?: string): "photo" | "video" | undefined {
+  if (!url) return undefined;
+  if (DIRECT_VIDEO_URL_RE.test(url)) return "video";
+  if (DIRECT_IMAGE_URL_RE.test(url)) return "photo";
+  return undefined;
+}
+
+function extractTelegramFileIdFromRelativeUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^\/api\/telegram\/media\/([^/?#]+)$/);
+  if (!m) return undefined;
+  try {
+    const decoded = decodeURIComponent(m[1]);
+    return TELEGRAM_FILE_ID_RE.test(decoded) ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Resolve YouTube privacy from caption; defaults to "public" per owner preference.
 function resolveYouTubePrivacy(caption: string): "public" | "private" | "unlisted" {
   const lower = (caption || "").toLowerCase();
@@ -2174,23 +2388,74 @@ async function publishViaWindsor(input: {
   }
 
   if (p === "tiktok") {
-    if (!safeMediaUrl || input.mediaType === "photo") {
+    const captionMedia = !safeMediaUrl ? extractDirectMediaUrlFromText(input.caption) : undefined;
+    const tiktokMediaUrl = safeMediaUrl || captionMedia?.url;
+    const resolvedType: "photo" | "video" =
+      input.mediaType ||
+      captionMedia?.mediaType ||
+      inferMediaTypeFromUrl(tiktokMediaUrl) ||
+      "video";
+
+    if (!tiktokMediaUrl) {
       return {
         platform: p,
         published: false,
-        note:
-          input.mediaType === "photo"
-            ? "Not posted — TikTok via Windsor accepts videos (not photos). Send a video file or video link to post."
-            : "Not posted — send a video file via your public Render bot or a public HTTPS video link (.mp4/.mov/.webm).",
+        note: input.fileId
+          ? "Not posted — send this video or photo from your public Render bot (https://pulsepoints.onrender.com) so TikTok can fetch it without exposing your Telegram token, or paste a direct public HTTPS .mp4/.jpg link."
+          : "Not posted — TikTok requires a video or photo (not text only). Send a video or photo via Telegram, or include a direct public HTTPS link (.mp4/.mov/.webm or .jpg/.png/.webp).",
       };
     }
+
+    const formatTikTokError = (msg: string): string => {
+      if (/11\s+december\s+2026|reconnect|sign in to tiktok|re-?auth|unauthori|scope|permission/i.test(msg)) {
+        return `TikTok publish failed: ${msg} — Open https://onboard.windsor.ai/ to reconnect TikTok Organic, then tap Refresh Windsor in PulsePilot.`;
+      }
+      return `TikTok publish failed: ${msg}`;
+    };
+
+    if (resolvedType === "photo") {
+      const titleLine = input.caption.split("\n")[0]?.trim().slice(0, 90);
+      const captionText = input.caption.trim().slice(0, 4000);
+      const basePhotoParams: Record<string, unknown> = {
+        photo_urls: [tiktokMediaUrl],
+        ...(titleLine ? { title: titleLine } : {}),
+        ...(captionText ? { caption: captionText } : {}),
+        privacy_level: "PUBLIC_TO_EVERYONE",
+      };
+      let res = await executeWindsorAction(
+        "tiktok_organic",
+        account.id,
+        "create_photo_post",
+        basePhotoParams,
+        apiKey
+      );
+      if (!res.ok && /privacy|private account|follower_of_creator|public_to_everyone/i.test(res.message)) {
+        res = await executeWindsorAction(
+          "tiktok_organic",
+          account.id,
+          "create_photo_post",
+          { ...basePhotoParams, privacy_level: "FOLLOWER_OF_CREATOR" },
+          apiKey
+        );
+      }
+      return {
+        platform: p,
+        published: res.ok,
+        externalId: res.externalId,
+        note: res.ok
+          ? `Live photo on TikTok (${account.name}) via Windsor.ai.`
+          : formatTikTokError(res.message),
+      };
+    }
+
+    const videoCaption = input.caption.trim().slice(0, 2200);
     const res = await executeWindsorAction(
       "tiktok_organic",
       account.id,
       "create_video_post",
       {
-        video_url: safeMediaUrl,
-        caption: input.caption.slice(0, 2200),
+        video_url: tiktokMediaUrl,
+        ...(videoCaption ? { caption: videoCaption } : {}),
       },
       apiKey
     );
@@ -2200,7 +2465,7 @@ async function publishViaWindsor(input: {
       externalId: res.externalId,
       note: res.ok
         ? `Live video on TikTok (${account.name}) via Windsor.ai.`
-        : `TikTok publish failed: ${res.message}`,
+        : formatTikTokError(res.message),
     };
   }
 
@@ -2440,6 +2705,251 @@ async function publishToYouTubeDirect(input: {
   }
 }
 
+async function publishToTikTokDirect(input: {
+  caption: string;
+  fileId?: string;
+  mediaType?: "photo" | "video";
+  mediaUrl?: string;
+}): Promise<PublishResult | null> {
+  const conn = getOwnerTikTokConnection();
+  if (!conn) return null;
+  const accessToken = await getValidTikTokAccessToken();
+  if (!accessToken) {
+    return {
+      platform: "tiktok",
+      published: false,
+      note: "TikTok direct session expired — open Channels and tap Connect TikTok to sign in again.",
+    };
+  }
+
+  const captionMedia = !isSafePublicHttpsUrl(input.mediaUrl)
+    ? extractDirectMediaUrlFromText(input.caption)
+    : undefined;
+  const explicitUrl = isSafePublicHttpsUrl(input.mediaUrl) || captionMedia?.url;
+  const resolvedType: "photo" | "video" =
+    input.mediaType ||
+    captionMedia?.mediaType ||
+    inferMediaTypeFromUrl(explicitUrl) ||
+    "video";
+
+  const label = conn.username ? `@${conn.username}` : conn.displayName || "TikTok";
+
+  try {
+    if (resolvedType === "photo") {
+      const photoUrl = explicitUrl || createTelegramRelayUrl(input.fileId, "photo");
+      if (!photoUrl) {
+        return {
+          platform: "tiktok",
+          published: false,
+          note: "Not posted directly — TikTok photo posts need a public HTTPS image link (or Render relay).",
+        };
+      }
+      const titleLine = input.caption.split("\n")[0]?.trim().slice(0, 90) || "";
+      const desc = input.caption.trim().slice(0, 4000);
+      const tryPhotoInit = async (privacyLevel: "PUBLIC_TO_EVERYONE" | "SELF_ONLY") => {
+        const initRes = await fetch("https://open.tiktokapis.com/v2/post/publish/content/init/", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json; charset=UTF-8",
+          },
+          body: JSON.stringify({
+            media_type: "PHOTO",
+            post_mode: "DIRECT_POST",
+            post_info: {
+              ...(titleLine ? { title: titleLine } : {}),
+              ...(desc ? { description: desc } : {}),
+              privacy_level: privacyLevel,
+              disable_comment: false,
+              auto_add_music: true,
+            },
+            source_info: {
+              source: "PULL_FROM_URL",
+              photo_cover_index: 0,
+              photo_images: [photoUrl],
+            },
+          }),
+        });
+        const initJson = (await initRes.json().catch(() => ({}))) as {
+          data?: { publish_id?: string };
+          error?: { code?: string; message?: string };
+        };
+        return { ok: initRes.ok && initJson.error?.code === "ok", initJson, status: initRes.status };
+      };
+
+      let privacyUsed: "PUBLIC_TO_EVERYONE" | "SELF_ONLY" = "PUBLIC_TO_EVERYONE";
+      let attempt = await tryPhotoInit("PUBLIC_TO_EVERYONE");
+      if (
+        !attempt.ok &&
+        /unaudited_client|private_accounts|privacy/i.test(
+          `${attempt.initJson.error?.code || ""} ${attempt.initJson.error?.message || ""}`
+        )
+      ) {
+        privacyUsed = "SELF_ONLY";
+        attempt = await tryPhotoInit("SELF_ONLY");
+      }
+      if (!attempt.ok) {
+        return {
+          platform: "tiktok",
+          published: false,
+          note: `TikTok direct photo failed: ${redactSecrets(
+            cleanText(attempt.initJson.error?.message || attempt.initJson.error?.code || `HTTP ${attempt.status}`, 240),
+            [accessToken]
+          )}`,
+        };
+      }
+      return {
+        platform: "tiktok",
+        published: true,
+        externalId: attempt.initJson.data?.publish_id,
+        note: `Direct photo sent to TikTok (${label})${privacyUsed === "SELF_ONLY" ? " as Private draft (TikTok requires app audit for Public direct posts)." : "."}`,
+      };
+    }
+
+    // Video direct upload: prefer FILE_UPLOAD for Telegram video files, PULL_FROM_URL for links
+    const title = input.caption.trim().slice(0, 2200);
+    if (input.fileId) {
+      const media = await downloadTelegramMedia(input.fileId);
+      if (media && media.buffer.length > 0) {
+        const videoSize = media.buffer.length;
+        const tryVideoInit = async (privacyLevel: "PUBLIC_TO_EVERYONE" | "SELF_ONLY") => {
+          const initRes = await fetch("https://open.tiktokapis.com/v2/post/publish/video/init/", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json; charset=UTF-8",
+            },
+            body: JSON.stringify({
+              post_info: {
+                ...(title ? { title } : {}),
+                privacy_level: privacyLevel,
+                disable_duet: false,
+                disable_comment: false,
+                disable_stitch: false,
+              },
+              source_info: {
+                source: "FILE_UPLOAD",
+                video_size: videoSize,
+                chunk_size: videoSize,
+                total_chunk_count: 1,
+              },
+            }),
+          });
+          const initJson = (await initRes.json().catch(() => ({}))) as {
+            data?: { publish_id?: string; upload_url?: string };
+            error?: { code?: string; message?: string };
+          };
+          return { ok: initRes.ok && initJson.error?.code === "ok", initJson, status: initRes.status };
+        };
+
+        let privacyUsed: "PUBLIC_TO_EVERYONE" | "SELF_ONLY" = "PUBLIC_TO_EVERYONE";
+        let attempt = await tryVideoInit("PUBLIC_TO_EVERYONE");
+        if (
+          !attempt.ok &&
+          /unaudited_client|private_accounts|privacy/i.test(
+            `${attempt.initJson.error?.code || ""} ${attempt.initJson.error?.message || ""}`
+          )
+        ) {
+          privacyUsed = "SELF_ONLY";
+          attempt = await tryVideoInit("SELF_ONLY");
+        }
+        if (!attempt.ok || !attempt.initJson.data?.upload_url) {
+          return {
+            platform: "tiktok",
+            published: false,
+            note: `TikTok direct video init failed: ${redactSecrets(
+              cleanText(attempt.initJson.error?.message || attempt.initJson.error?.code || `HTTP ${attempt.status}`, 240),
+              [accessToken]
+            )}`,
+          };
+        }
+
+        const safeMime = media.mimeType.startsWith("video/") ? media.mimeType.split(";")[0].trim() : "video/mp4";
+        const uploadRes = await fetch(attempt.initJson.data.upload_url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": safeMime,
+            "Content-Length": String(videoSize),
+            "Content-Range": `bytes 0-${videoSize - 1}/${videoSize}`,
+          },
+          body: new Uint8Array(media.buffer),
+        });
+        if (!uploadRes.ok) {
+          return {
+            platform: "tiktok",
+            published: false,
+            note: `TikTok direct video upload failed (HTTP ${uploadRes.status}).`,
+          };
+        }
+        return {
+          platform: "tiktok",
+          published: true,
+          externalId: attempt.initJson.data.publish_id,
+          note: `Direct video uploaded to TikTok (${label})${privacyUsed === "SELF_ONLY" ? " as Private draft (TikTok requires app audit for Public direct posts)." : "."}`,
+        };
+      }
+    }
+
+    if (explicitUrl) {
+      const initRes = await fetch("https://open.tiktokapis.com/v2/post/publish/video/init/", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+        },
+        body: JSON.stringify({
+          post_info: {
+            ...(title ? { title } : {}),
+            privacy_level: "PUBLIC_TO_EVERYONE",
+            disable_duet: false,
+            disable_comment: false,
+            disable_stitch: false,
+          },
+          source_info: {
+            source: "PULL_FROM_URL",
+            video_url: explicitUrl,
+          },
+        }),
+      });
+      const initJson = (await initRes.json().catch(() => ({}))) as {
+        data?: { publish_id?: string };
+        error?: { code?: string; message?: string };
+      };
+      if (!initRes.ok || initJson.error?.code !== "ok") {
+        return {
+          platform: "tiktok",
+          published: false,
+          note: `TikTok direct video link failed: ${redactSecrets(
+            cleanText(initJson.error?.message || initJson.error?.code || `HTTP ${initRes.status}`, 240),
+            [accessToken]
+          )}`,
+        };
+      }
+      return {
+        platform: "tiktok",
+        published: true,
+        externalId: initJson.data?.publish_id,
+        note: `Direct video submitted to TikTok (${label}).`,
+      };
+    }
+
+    return {
+      platform: "tiktok",
+      published: false,
+      note: "Not posted — TikTok requires a video or photo.",
+    };
+  } catch (err) {
+    return {
+      platform: "tiktok",
+      published: false,
+      note: `TikTok direct publish failed: ${redactSecrets(
+        err instanceof Error ? err.message : "Network error",
+        [accessToken]
+      )}`,
+    };
+  }
+}
+
 async function publishToPlatform(input: {
   platform: string;
   caption: string;
@@ -2464,6 +2974,21 @@ async function publishToPlatform(input: {
   }
   if (p === "x" || p === "twitter") {
     return publishToX(input);
+  }
+  if (p === "tiktok") {
+    const directTt = await publishToTikTokDirect(input);
+    if (directTt?.published) return directTt;
+    const windsorTt = await publishViaWindsor({ ...input, platform: "tiktok" });
+    if (windsorTt?.published) return windsorTt;
+    if (directTt && windsorTt) {
+      return {
+        platform: "tiktok",
+        published: false,
+        note: `${windsorTt.note} (Direct TikTok also failed: ${directTt.note})`,
+      };
+    }
+    if (directTt) return directTt;
+    if (windsorTt) return windsorTt;
   }
   if (p === "youtube") {
     const directYt = await publishToYouTubeDirect(input);
@@ -2562,10 +3087,12 @@ app.use((req, res, next) => {
   next();
 });
 
-// Temporary token-free media relay so Windsor can fetch Telegram photos/videos safely
+// Temporary token-free media relay so Windsor (TikTok/Threads/YouTube/Instagram)
+// can fetch Telegram photos/videos safely — supports HEAD & byte-range probes.
 app.get("/api/media/relay/:tokenAndExt", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Accept-Ranges", "bytes");
   const raw = typeof req.params.tokenAndExt === "string" ? req.params.tokenAndExt : "";
   const match = raw.match(TELEGRAM_RELAY_TOKEN_RE);
   if (!match) {
@@ -2590,9 +3117,40 @@ app.get("/api/media/relay/:tokenAndExt", async (req, res) => {
         : entry.mediaType === "video"
         ? "video/mp4"
         : "image/jpeg";
+    const total = media.buffer.length;
     res.setHeader("Content-Type", safeMime);
-    res.setHeader("Content-Length", String(media.buffer.length));
-    res.status(200).send(media.buffer);
+
+    const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        const start = m[1] ? Number(m[1]) : 0;
+        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < total) {
+          const chunk = media.buffer.subarray(start, end + 1);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+          res.setHeader("Content-Length", String(chunk.length));
+          res.status(206);
+          if (req.method === "HEAD") {
+            res.end();
+            return;
+          }
+          res.send(chunk);
+          return;
+        }
+        res.setHeader("Content-Range", `bytes */${total}`);
+        res.status(416).end();
+        return;
+      }
+    }
+
+    res.setHeader("Content-Length", String(total));
+    res.status(200);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.send(media.buffer);
   } catch {
     res.status(502).end();
   }
@@ -3044,11 +3602,22 @@ app.get("/api/auth/oauth/vault", async (req, res) => {
     }
   }
 
+  let ttConn = getOwnerTikTokConnection();
+  if (ttConn) {
+    if (!ttConn.ownerUid) {
+      ttConn = { ...ttConn, ownerUid: caller.uid };
+      setOwnerTikTokConnection(ttConn);
+    } else if (ttConn.ownerUid !== caller.uid) {
+      ttConn = null;
+    }
+  }
+
   res.json({
     ok: true,
     youtube: ytConn ? encryptOAuthBundle("youtube", ytConn) : null,
     x: xConn ? encryptOAuthBundle("x", xConn) : null,
     facebook: fbConn ? encryptOAuthBundle("facebook", fbConn) : null,
+    tiktok: ttConn ? encryptOAuthBundle("tiktok", ttConn) : null,
   });
 });
 
@@ -3067,10 +3636,16 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
   const youtubeCipher = typeof req.body?.youtube === "string" ? req.body.youtube : "";
   const xCipher = typeof req.body?.x === "string" ? req.body.x : "";
   const facebookCipher = typeof req.body?.facebook === "string" ? req.body.facebook : "";
+  const tiktokCipher = typeof req.body?.tiktok === "string" ? req.body.tiktok : "";
 
-  const restored = { youtube: false, x: false, facebook: false };
-  const refreshed = { youtube: false, x: false, facebook: false };
-  const updatedVault: { youtube?: string | null; x?: string | null; facebook?: string | null } = {};
+  const restored = { youtube: false, x: false, facebook: false, tiktok: false };
+  const refreshed = { youtube: false, x: false, facebook: false, tiktok: false };
+  const updatedVault: {
+    youtube?: string | null;
+    x?: string | null;
+    facebook?: string | null;
+    tiktok?: string | null;
+  } = {};
 
   if (youtubeCipher) {
     const decodedYt = decryptOAuthBundle("youtube", youtubeCipher);
@@ -3162,9 +3737,43 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
     }
   }
 
+  if (tiktokCipher) {
+    const decodedTt = decryptOAuthBundle("tiktok", tiktokCipher);
+    if (decodedTt && isValidTikTokConnPayload(decodedTt)) {
+      if (!decodedTt.ownerUid || decodedTt.ownerUid === caller.uid) {
+        const currentTt = getOwnerTikTokConnection();
+        const shouldRestore =
+          !currentTt ||
+          (!currentTt.ownerUid && decodedTt.connectedAt >= currentTt.connectedAt) ||
+          (currentTt.ownerUid === caller.uid && decodedTt.connectedAt > currentTt.connectedAt);
+        if (shouldRestore) {
+          const nextTt: TikTokTokenConnection = { ...decodedTt, ownerUid: caller.uid };
+          setOwnerTikTokConnection(nextTt);
+          restored.tiktok = true;
+          if (nextTt.expiresAt <= Date.now() + 60_000 && nextTt.refreshToken) {
+            const fresh = await getValidTikTokAccessToken();
+            if (fresh) {
+              refreshed.tiktok = true;
+              const latestTt = getOwnerTikTokConnection();
+              updatedVault.tiktok = latestTt ? encryptOAuthBundle("tiktok", latestTt) : null;
+            }
+          }
+          const finalTt = getOwnerTikTokConnection();
+          if (finalTt?.accessToken) {
+            recordTikTokOAuthAttempt(
+              "ok",
+              finalTt.username ? `Restored @${finalTt.username}` : "Restored TikTok connection"
+            );
+          }
+        }
+      }
+    }
+  }
+
   const finalYt = getOwnerYouTubeConnection();
   const finalX = getOwnerXConnection();
   const finalFb = getOwnerFacebookConnection();
+  const finalTt = getOwnerTikTokConnection();
   res.json({
     ok: true,
     restored,
@@ -3172,8 +3781,184 @@ app.post("/api/auth/oauth/restore", async (req, res) => {
     youtubeConnected: Boolean(finalYt?.accessToken && (finalYt.expiresAt > Date.now() + 5_000 || finalYt.refreshToken)),
     xConnected: Boolean(finalX?.accessToken && (finalX.expiresAt > Date.now() + 5_000 || finalX.refreshToken)),
     facebookConnected: Boolean(finalFb?.pageAccessToken && finalFb?.pageId),
+    tiktokConnected: Boolean(finalTt?.accessToken && (finalTt.expiresAt > Date.now() + 5_000 || finalTt.refreshToken)),
     updatedVault,
   });
+});
+
+// ---------------------------------------------------------------------------
+// 1c-quater. TikTok OAuth 2.0 (Login Kit v2 + Direct Posting) Routes
+// ---------------------------------------------------------------------------
+app.get("/api/auth/tiktok/status", async (_req, res) => {
+  const clientKey = process.env["TIKTOK_CLIENT_KEY"]?.trim() || "";
+  const clientSecret = process.env["TIKTOK_CLIENT_SECRET"]?.trim() || "";
+  const missingSecrets: string[] = [];
+  if (!clientKey) missingSecrets.push("TIKTOK_CLIENT_KEY");
+  if (!clientSecret) missingSecrets.push("TIKTOK_CLIENT_SECRET");
+  let conn = getOwnerTikTokConnection();
+  if (conn && conn.expiresAt <= Date.now() + 60_000 && conn.refreshToken) {
+    await getValidTikTokAccessToken();
+    conn = getOwnerTikTokConnection();
+  }
+  const connected = Boolean(conn?.accessToken && (conn.expiresAt > Date.now() + 5_000 || conn.refreshToken));
+  res.json({
+    configured: Boolean(clientKey && clientSecret),
+    connected,
+    username: conn?.username || undefined,
+    displayName: conn?.displayName || undefined,
+    callbackUrl: getTikTokRedirectUri(),
+    missingSecrets,
+    lastAttempt: ttGlobalStore.__ttLastOAuthAttempt || null,
+  });
+});
+
+app.get("/api/auth/tiktok/url", (_req, res) => {
+  const clientKey = process.env["TIKTOK_CLIENT_KEY"]?.trim() || "";
+  const clientSecret = process.env["TIKTOK_CLIENT_SECRET"]?.trim() || "";
+  if (!clientKey || !clientSecret) {
+    res.status(400).json({
+      error: "Add TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET in Environment / Secrets first.",
+    });
+    return;
+  }
+  const redirectUri = getTikTokRedirectUri();
+  const { state, nonce, codeChallenge } = createTikTokOAuthState(redirectUri);
+  res.cookie(TT_OAUTH_STATE_COOKIE, nonce, {
+    ...X_STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+  const params = new URLSearchParams({
+    client_key: clientKey,
+    scope: TT_OAUTH_SCOPES,
+    response_type: "code",
+    redirect_uri: redirectUri,
+    state,
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
+  });
+  res.json({
+    url: `https://www.tiktok.com/v2/auth/authorize/?${params.toString()}`,
+    redirectUri,
+  });
+});
+
+app.get([TT_OAUTH_CALLBACK_PATH, `${TT_OAUTH_CALLBACK_PATH}/`], async (req, res) => {
+  const cookies = parseRequestCookies(req.headers.cookie);
+  const error = typeof req.query["error"] === "string" ? req.query["error"] : undefined;
+  const errorDescription =
+    typeof req.query["error_description"] === "string" ? req.query["error_description"] : undefined;
+  const code = typeof req.query["code"] === "string" ? req.query["code"] : undefined;
+  const state = typeof req.query["state"] === "string" ? req.query["state"] : undefined;
+  const nonce = cookies[TT_OAUTH_STATE_COOKIE] || "";
+  res.clearCookie(TT_OAUTH_STATE_COOKIE, X_STATE_COOKIE_BASE);
+
+  if (error) {
+    const reason = cleanText(errorDescription || error, 240);
+    recordTikTokOAuthAttempt("error", reason);
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, reason, "TikTok"));
+    return;
+  }
+  if (!code || !state || !nonce) {
+    recordTikTokOAuthAttempt("error", "Missing OAuth authorization code or browser state cookie.");
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, "Missing TikTok authorization state.", "TikTok"));
+    return;
+  }
+  const verified = consumeTikTokOAuthState(state, nonce);
+  if (!verified) {
+    recordTikTokOAuthAttempt("error", "Invalid or expired TikTok OAuth state.");
+    res.status(400).type("html").send(renderOAuthCallbackHtml(false, "Invalid or expired TikTok authorization state.", "TikTok"));
+    return;
+  }
+  const clientKey = process.env["TIKTOK_CLIENT_KEY"]?.trim() || "";
+  const clientSecret = process.env["TIKTOK_CLIENT_SECRET"]?.trim() || "";
+  if (!clientKey || !clientSecret) {
+    res.status(500).type("html").send(renderOAuthCallbackHtml(false, "TikTok app credentials are missing on the server.", "TikTok"));
+    return;
+  }
+  try {
+    const tokenBody = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      code,
+      grant_type: "authorization_code",
+      redirect_uri: verified.redirectUri,
+      code_verifier: verified.codeVerifier,
+    });
+    const tokenRes = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenBody.toString(),
+    });
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      open_id?: string;
+      error?: string;
+      error_description?: string;
+    };
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      const msg = cleanText(
+        tokenJson.error_description || tokenJson.error || `TikTok token exchange failed (HTTP ${tokenRes.status})`,
+        240
+      );
+      recordTikTokOAuthAttempt("error", msg);
+      res.status(400).type("html").send(renderOAuthCallbackHtml(false, msg, "TikTok"));
+      return;
+    }
+
+    let username = "";
+    let displayName = "TikTok Creator";
+    try {
+      const infoRes = await fetch(
+        "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username",
+        {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        }
+      );
+      const infoJson = (await infoRes.json().catch(() => ({}))) as {
+        data?: { user?: { open_id?: string; display_name?: string; username?: string } };
+      };
+      if (infoRes.ok && infoJson.data?.user) {
+        username = cleanText(infoJson.data.user.username || "", 80);
+        displayName = cleanText(infoJson.data.user.display_name || username || "TikTok Creator", 100);
+      }
+    } catch {
+      // Optional profile lookup failure is non-fatal
+    }
+
+    setOwnerTikTokConnection({
+      openId: tokenJson.open_id || "",
+      username,
+      displayName,
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token || "",
+      expiresAt: Date.now() + (typeof tokenJson.expires_in === "number" ? tokenJson.expires_in : 86400) * 1000,
+      connectedAt: new Date().toISOString(),
+    });
+    recordTikTokOAuthAttempt(
+      "ok",
+      username ? `Connected @${username}` : `Connected ${displayName}`
+    );
+    res.status(200).type("html").send(renderOAuthCallbackHtml(true, undefined, "TikTok"));
+  } catch (err) {
+    const msg = cleanText(
+      err instanceof Error ? err.message : "Could not complete TikTok sign-in.",
+      240
+    );
+    recordTikTokOAuthAttempt("error", msg);
+    res.status(500).type("html").send(renderOAuthCallbackHtml(false, msg, "TikTok"));
+  }
+});
+
+app.post("/api/auth/tiktok/disconnect", (req, res) => {
+  if (!isAllowedXOrigin(req.headers.origin)) {
+    res.status(403).json({ error: "Forbidden origin" });
+    return;
+  }
+  setOwnerTikTokConnection(null);
+  recordTikTokOAuthAttempt("ok", "Disconnected TikTok account.");
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -4185,7 +4970,7 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       `Facebook: ${status.meta ? "Token saved (or link Facebook Organic in Windsor.ai)" : "Link Facebook Organic in Windsor.ai"}`,
       `X / Twitter: ${xStatus}`,
       `YouTube: ${getOwnerYouTubeConnection()?.accessToken ? "Connected directly + Windsor.ai" : status.windsor ? "Ready via Windsor.ai (link upload)" : status.youtube ? "Keys ready — click Connect YouTube" : "Needs keys"}`,
-      `TikTok: ${status.windsor ? "Ready via Windsor.ai (link upload)" : status.tiktok ? "Configured" : "Needs keys"}`,
+      `TikTok: ${status.windsor ? "Ready via Windsor.ai (videos & photos)" : status.tiktok ? "Configured" : "Needs keys"}`,
       `LinkedIn: ${status.linkedin ? "Configured" : "Link in Windsor.ai"}`,
       `Cloudflare Pages: ${status.cloudflare ? "Connected" : "Needs keys"}`,
       `Media Inbox: ${telegramMediaInbox.length} item(s)`,
@@ -5551,12 +6336,14 @@ app.post("/api/social/publish", async (req, res) => {
   const platform = cleanText(req.body?.platform, 32).toLowerCase();
   const caption = cleanText(req.body?.caption, 3000);
   const rawFileId = cleanText(req.body?.fileId, 200);
-  const fileId = TELEGRAM_FILE_ID_RE.test(rawFileId) ? rawFileId : undefined;
+  const fileId =
+    (TELEGRAM_FILE_ID_RE.test(rawFileId) ? rawFileId : undefined) ||
+    extractTelegramFileIdFromRelativeUrl(req.body?.mediaUrl);
+  const mediaUrl = isSafePublicHttpsUrl(req.body?.mediaUrl);
   const mediaType: "photo" | "video" | undefined =
     req.body?.mediaType === "photo" || req.body?.mediaType === "video"
       ? req.body.mediaType
-      : undefined;
-  const mediaUrl = isSafePublicHttpsUrl(req.body?.mediaUrl);
+      : inferMediaTypeFromUrl(mediaUrl);
 
   if (!platform || !caption) {
     return res.status(400).json({ error: "Platform and caption are required." });
@@ -5581,12 +6368,14 @@ app.post("/api/social/publish", async (req, res) => {
 app.post("/api/social/publish-all", async (req, res) => {
   const caption = cleanText(req.body?.caption, 3000);
   const rawFileId = cleanText(req.body?.fileId, 200);
-  const fileId = TELEGRAM_FILE_ID_RE.test(rawFileId) ? rawFileId : undefined;
+  const fileId =
+    (TELEGRAM_FILE_ID_RE.test(rawFileId) ? rawFileId : undefined) ||
+    extractTelegramFileIdFromRelativeUrl(req.body?.mediaUrl);
+  const mediaUrl = isSafePublicHttpsUrl(req.body?.mediaUrl);
   const mediaType: "photo" | "video" | undefined =
     req.body?.mediaType === "photo" || req.body?.mediaType === "video"
       ? req.body.mediaType
-      : undefined;
-  const mediaUrl = isSafePublicHttpsUrl(req.body?.mediaUrl);
+      : inferMediaTypeFromUrl(mediaUrl);
   const platforms = Array.isArray(req.body?.platforms)
     ? req.body.platforms.filter((p: unknown): p is string => typeof p === "string")
     : ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"];

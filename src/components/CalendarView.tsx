@@ -46,12 +46,18 @@ export const CalendarView: React.FC<Props> = ({
       const res = await fetch('/api/social/publish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platform: post.platform, caption: post.caption }),
+        body: JSON.stringify({
+          platform: post.platform,
+          caption: post.caption,
+          mediaUrl: post.mediaUrl || undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Publish request failed.');
-      await onUpdateStatus(post, 'published', data.note || 'Approved and logged.');
-      setNotice(data.note || 'Post updated.');
+      if (data.published) {
+        await onUpdateStatus(post, 'published', data.note || 'Published live.');
+      }
+      setNotice(data.note || (data.published ? 'Published live.' : 'Could not publish to this platform.'));
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Could not publish.');
     } finally {

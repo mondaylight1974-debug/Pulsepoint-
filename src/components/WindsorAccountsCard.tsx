@@ -12,12 +12,12 @@ interface WindsorStatus {
 }
 
 const CAPABILITY_NOTES: Record<string, string> = {
-  threads: 'Text posts live now · public image/video links supported',
-  youtube: 'Video upload via public HTTPS link (saved as Private)',
-  tiktok_organic: 'Video posts via public HTTPS link',
-  instagram: 'Image & video posts via public HTTPS link',
+  threads: 'Text, image & video posts via Windsor.ai',
+  youtube: 'Video uploads via Windsor.ai (Public by default)',
+  tiktok_organic: 'Photo & video posts via Windsor.ai',
+  instagram: 'Image & video posts via Windsor.ai',
   linkedin_organic: 'Text posts live now',
-  facebook_organic: '15 actions available',
+  facebook_organic: 'Text, photo & video posts via Windsor.ai',
   twitter: 'Read-only in Windsor',
 };
 

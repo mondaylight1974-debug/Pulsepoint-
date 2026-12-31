@@ -5,6 +5,7 @@ import { formatCompactNumber, PLATFORM_LIST, PLATFORMS } from '../lib/platforms'
 import { PlatformIcon } from './PlatformIcon';
 import { ConnectXButton } from './ConnectXButton';
 import { ConnectYouTubeButton } from './ConnectYouTubeButton';
+import { ConnectTikTokButton } from './ConnectTikTokButton';
 import { FacebookStatusCard } from './FacebookStatusCard';
 import { WindsorAccountsCard } from './WindsorAccountsCard';
 import type { PlatformId, SocialAccount } from '../types';
@@ -91,6 +92,7 @@ export const AccountsView: React.FC<Props> = ({
 
       <FacebookStatusCard />
       <ConnectYouTubeButton />
+      <ConnectTikTokButton />
       <ConnectXButton />
       <WindsorAccountsCard />
 

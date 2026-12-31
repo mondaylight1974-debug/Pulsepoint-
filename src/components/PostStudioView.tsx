@@ -136,6 +136,10 @@ export const PostStudioView: React.FC<Props> = ({
   const [exporting, setExporting] = useState(false);
   const [publishingAll, setPublishingAll] = useState(false);
   const [publishReceipts, setPublishReceipts] = useState<PublishAllReceipt[]>([]);
+  const [loadedTelegramMedia, setLoadedTelegramMedia] = useState<{
+    fileId: string;
+    mediaType: 'photo' | 'video';
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [sourceText, setSourceText] = useState('');
@@ -150,14 +154,22 @@ export const PostStudioView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!editorSeed) return;
-    if (editorSeed.mediaType === 'photo' && editorSeed.fileId) {
-      setMediaUrl(`/api/telegram/media/${encodeURIComponent(editorSeed.fileId)}`);
+    if (editorSeed.fileId) {
+      setLoadedTelegramMedia({
+        fileId: editorSeed.fileId,
+        mediaType: editorSeed.mediaType === 'video' ? 'video' : 'photo',
+      });
+      if (editorSeed.mediaType === 'photo') {
+        setMediaUrl(`/api/telegram/media/${encodeURIComponent(editorSeed.fileId)}`);
+      }
     }
     setTitle(editorSeed.parsedTitle || '');
     setCaption(editorSeed.caption || '');
     setEdit(editorSeed.editSettings || DEFAULT_EDIT);
     setMode('editor');
-    setFeedback(`Loaded Telegram photo "${editorSeed.parsedTitle}" into the Photo Editor.`);
+    setFeedback(
+      `Loaded Telegram ${editorSeed.mediaType === 'video' ? 'video' : 'photo'} "${editorSeed.parsedTitle}" into AI Studio.`
+    );
     onClearEditorSeed?.();
   }, [editorSeed, onClearEditorSeed]);
 
@@ -274,6 +286,9 @@ export const PostStudioView: React.FC<Props> = ({
         body: JSON.stringify({
           caption: caption.trim(),
           platforms: PLATFORM_LIST.map((p) => p.id),
+          mediaUrl: mediaUrl && !mediaUrl.startsWith('data:') ? mediaUrl : undefined,
+          fileId: loadedTelegramMedia?.fileId || undefined,
+          mediaType: loadedTelegramMedia?.mediaType || undefined,
         }),
       });
       const data = await res.json();
