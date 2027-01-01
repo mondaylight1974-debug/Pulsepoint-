@@ -4,7 +4,8 @@ import { RefreshCw, Layers } from 'lucide-react';
 interface WindsorStatus {
   configured: boolean;
   connected: boolean;
-  accounts: { connector: string; name: string; id: string }[];
+  accounts: { connector: string; name: string; id: string; enabled?: boolean }[];
+  disabledConnectors?: string[];
   actionsByConnector: Record<string, { ok: boolean; actions: string[]; note?: string }>;
   linkedError?: string;
   message?: string;
@@ -24,6 +25,8 @@ const CAPABILITY_NOTES: Record<string, string> = {
 export const WindsorAccountsCard: React.FC = () => {
   const [status, setStatus] = useState<WindsorStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [toggling, setToggling] = useState<string | null>(null);
+  const [toggleError, setToggleError] = useState<string | null>(null);
 
   async function loadWindsor(forceRefresh = false) {
     setLoading(true);
@@ -45,6 +48,28 @@ export const WindsorAccountsCard: React.FC = () => {
     }
   }
 
+  async function toggleConnector(connector: string, currentlyEnabled: boolean) {
+    setToggling(connector);
+    setToggleError(null);
+    try {
+      const res = await fetch(`/api/windsor/connectors/${encodeURIComponent(connector)}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ enabled: !currentlyEnabled }),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(d.error || 'Could not update connector.');
+      }
+      await loadWindsor(false);
+    } catch (err) {
+      setToggleError(err instanceof Error ? err.message : 'Could not update connector.');
+    } finally {
+      setToggling(null);
+    }
+  }
+
   useEffect(() => {
     void loadWindsor(false);
   }, []);
@@ -54,6 +79,8 @@ export const WindsorAccountsCard: React.FC = () => {
     (c) => !linkedConnectors.has(c)
   );
   const actionEntries = Object.entries(status?.actionsByConnector || {});
+
+  const activeCount = (status?.accounts || []).filter((a) => a.enabled !== false).length;
 
   return (
     <div className="bg-[#FFFEFB] border border-[#E3DFD6] rounded-3xl p-6 space-y-4">
@@ -70,7 +97,7 @@ export const WindsorAccountsCard: React.FC = () => {
               {loading
                 ? 'Checking Windsor.ai...'
                 : status?.connected
-                ? `Connected — ${status.accounts.length} active account(s) ready in PulsePilot`
+                ? `Connected — ${activeCount} of ${status.accounts.length} account(s) active in PulsePilot`
                 : status?.error || status?.linkedError || status?.message || 'Not connected'}
             </p>
           </div>
@@ -86,25 +113,66 @@ export const WindsorAccountsCard: React.FC = () => {
         </button>
       </div>
 
+      {toggleError && (
+        <p role="alert" className="text-xs text-[#A6281A] bg-[#FDF1EF] border border-[#F2CFC9] rounded-xl px-3 py-2">
+          {toggleError}
+        </p>
+      )}
+
       {status?.accounts && status.accounts.length > 0 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {status.accounts.map((acc) => (
-            <div
-              key={`${acc.connector}-${acc.id || acc.name}`}
-              className="bg-[#F9F7F2] border border-[#E3DFD6] rounded-2xl px-4 py-3 text-xs space-y-1"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <p className="font-semibold text-[#1D241C] truncate">{acc.name}</p>
-                <span className="text-[10px] font-semibold text-[#3E6436] shrink-0">Connected</span>
+          {status.accounts.map((acc) => {
+            const isEnabled =
+              acc.enabled !== false &&
+              !(status.disabledConnectors || []).includes(acc.connector.toLowerCase());
+            return (
+              <div
+                key={`${acc.connector}-${acc.id || acc.name}`}
+                className={`border rounded-2xl px-4 py-3 text-xs space-y-1.5 ${
+                  isEnabled
+                    ? 'bg-[#F9F7F2] border-[#E3DFD6]'
+                    : 'bg-[#FBF6F4] border-[#EAD5CE]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-semibold text-[#1D241C] truncate">{acc.name}</p>
+                  <span
+                    className={`text-[10px] font-semibold shrink-0 ${
+                      isEnabled ? 'text-[#3E6436]' : 'text-[#A6281A]'
+                    }`}
+                  >
+                    {isEnabled ? 'Connected' : 'Disconnected'}
+                  </span>
+                </div>
+                <p className="text-[11px] font-medium text-[#5A6357] capitalize">
+                  {acc.connector.replace(/_/g, ' ')}
+                </p>
+                <p className="text-[11px] text-[#737B70] leading-snug">
+                  {isEnabled
+                    ? CAPABILITY_NOTES[acc.connector.toLowerCase()] || 'Connected via Windsor.ai'
+                    : 'Paused in PulsePilot — nothing will be posted here until you reconnect.'}
+                </p>
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    disabled={toggling === acc.connector}
+                    onClick={() => void toggleConnector(acc.connector, isEnabled)}
+                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-full transition-colors disabled:opacity-50 ${
+                      isEnabled
+                        ? 'text-[#A6281A] bg-[#FDF1EF] hover:bg-[#F7DDD8]'
+                        : 'text-[#1D241C] bg-[#EFF3EC] hover:bg-[#DFEAD9]'
+                    }`}
+                  >
+                    {toggling === acc.connector
+                      ? 'Updating...'
+                      : isEnabled
+                      ? 'Disconnect'
+                      : 'Reconnect'}
+                  </button>
+                </div>
               </div>
-              <p className="text-[11px] font-medium text-[#5A6357] capitalize">
-                {acc.connector.replace(/_/g, ' ')}
-              </p>
-              <p className="text-[11px] text-[#737B70] leading-snug">
-                {CAPABILITY_NOTES[acc.connector.toLowerCase()] || 'Connected via Windsor.ai'}
-              </p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

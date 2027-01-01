@@ -25,6 +25,7 @@ export const ConnectTikTokButton: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [windsorTtName, setWindsorTtName] = useState<string>('');
+  const [windsorTtDisabled, setWindsorTtDisabled] = useState(false);
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
@@ -50,10 +51,17 @@ export const ConnectTikTokButton: React.FC = () => {
       setStatus(data);
       if (windsorRes && windsorRes.ok) {
         const w = (await windsorRes.json().catch(() => null)) as {
-          accounts?: { connector: string; name: string; id: string }[];
+          accounts?: { connector: string; name: string; id: string; enabled?: boolean }[];
+          disabledConnectors?: string[];
         } | null;
         const tt = w?.accounts?.find((a) => a.connector.toLowerCase() === 'tiktok_organic');
         setWindsorTtName(tt?.name || '');
+        setWindsorTtDisabled(
+          Boolean(
+            tt &&
+              (tt.enabled === false || (w?.disabledConnectors || []).includes('tiktok_organic'))
+          )
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Status check failed.');
@@ -194,9 +202,11 @@ export const ConnectTikTokButton: React.FC = () => {
               {loading
                 ? 'Checking connection...'
                 : status?.connected
-                ? `Connected directly${accountLabel ? ` as ${accountLabel}` : ''} · direct videos & photos ready (Windsor fallback active)`
+                ? `Connected directly${accountLabel ? ` as ${accountLabel}` : ''} · direct videos & photos ready${windsorTtDisabled ? '' : ' (Windsor fallback active)'}`
+                : windsorTtName && windsorTtDisabled
+                ? `TikTok (${windsorTtName}) is disconnected in PulsePilot · nothing will be posted to TikTok`
                 : windsorTtName
-                ? `Working now via Windsor.ai (${windsorTtName}) · add TikTok keys below for direct posting too`
+                ? `Working via Windsor.ai (${windsorTtName}) · add TikTok keys below for direct posting too`
                 : status?.configured
                 ? 'TikTok keys detected — click Connect TikTok to authorize direct posting'
                 : 'Add TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET in Environment / Secrets for direct TikTok login'}
@@ -258,7 +268,9 @@ export const ConnectTikTokButton: React.FC = () => {
             {callbackDisplay}
           </code>
           <p className="text-[11px] text-[#737B70]">
-            Until direct TikTok keys are added, PulsePilot already posts both videos and photos via Windsor.ai{windsorTtName ? ` (${windsorTtName})` : ''}.
+            {windsorTtName && windsorTtDisabled
+              ? `TikTok (${windsorTtName}) is currently disconnected in PulsePilot. Re-enable it in Windsor.ai Connected Accounts below anytime.`
+              : `Until direct TikTok keys are added, PulsePilot posts both videos and photos via Windsor.ai${windsorTtName ? ` (${windsorTtName})` : ''}.`}
           </p>
         </div>
       )}

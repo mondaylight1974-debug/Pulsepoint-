@@ -3,8 +3,13 @@ import express from "express";
 import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -83,7 +88,7 @@ const TELEGRAM_MEDIA_LIMIT = 24;
 
 interface TelegramScheduledJob {
   id: string;
-  kind: "post" | "reminder";
+  kind: "post" | "reminder" | "health_check" | "trends";
   chatId: string;
   title: string;
   caption: string;
@@ -91,6 +96,7 @@ interface TelegramScheduledJob {
   fileId?: string;
   mediaType?: "photo" | "video";
   mediaUrl?: string;
+  replyAsVoice?: boolean;
   scheduledFor: string;
   status: "pending" | "running" | "done" | "failed" | "cancelled";
   createdAt: string;
@@ -132,7 +138,10 @@ function loadTelegramSchedule() {
       const obj = item as Partial<TelegramScheduledJob>;
       if (
         typeof obj.id !== "string" ||
-        (obj.kind !== "post" && obj.kind !== "reminder") ||
+        (obj.kind !== "post" &&
+          obj.kind !== "reminder" &&
+          obj.kind !== "health_check" &&
+          obj.kind !== "trends") ||
         typeof obj.chatId !== "string" ||
         typeof obj.scheduledFor !== "string" ||
         !Number.isFinite(Date.parse(obj.scheduledFor))
@@ -171,6 +180,7 @@ function loadTelegramSchedule() {
             : undefined,
         mediaType: obj.mediaType === "photo" || obj.mediaType === "video" ? obj.mediaType : undefined,
         mediaUrl: typeof obj.mediaUrl === "string" && obj.mediaUrl.startsWith("https://") ? obj.mediaUrl.slice(0, 1000) : undefined,
+        replyAsVoice: Boolean(obj.replyAsVoice),
         scheduledFor: obj.scheduledFor,
         status,
         createdAt: typeof obj.createdAt === "string" ? obj.createdAt : new Date().toISOString(),
@@ -217,6 +227,28 @@ function parseFutureScheduleIso(raw?: string): string | null {
   const maxAhead = 90 * 24 * 60 * 60 * 1000; // 90 days
   if (ms < now + 20_000 || ms > now + maxAhead) return null;
   return new Date(ms).toISOString();
+}
+
+function parseRelativeScheduleFallback(text: string): string | null {
+  if (!text) return null;
+  const m = text.match(
+    /\b(?:in|after)\s+(?:the\s+next\s+)?(\d{1,4})\s*(sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?)\b/i
+  );
+  if (!m) return null;
+  const qty = Number(m[1]);
+  if (!Number.isFinite(qty) || qty <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const msPerUnit = unit.startsWith("sec")
+    ? 1000
+    : unit.startsWith("min")
+    ? 60_000
+    : unit.startsWith("h")
+    ? 3_600_000
+    : 86_400_000;
+  const target = Date.now() + qty * msPerUnit;
+  const maxAhead = 90 * 24 * 60 * 60 * 1000;
+  if (target < Date.now() + 20_000 || target > Date.now() + maxAhead) return null;
+  return new Date(target).toISOString();
 }
 
 function formatScheduleTimeUtc(iso: string): string {
@@ -1955,7 +1987,61 @@ const WINDSOR_SOCIAL_CONNECTORS = [
   "twitter",
 ] as const;
 
-type WindsorAccount = { connector: string; name: string; id: string };
+type WindsorAccount = { connector: string; name: string; id: string; enabled?: boolean };
+
+const WINDSOR_STATE_FILE = path.join(__dirname, ".data", "windsor_state.json");
+const disabledWindsorConnectors = new Set<string>();
+
+function loadWindsorState() {
+  try {
+    if (!fs.existsSync(WINDSOR_STATE_FILE)) return;
+    const raw = fs.readFileSync(WINDSOR_STATE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as { disabledConnectors?: unknown };
+    if (Array.isArray(parsed.disabledConnectors)) {
+      for (const item of parsed.disabledConnectors) {
+        if (typeof item === "string" && (WINDSOR_SOCIAL_CONNECTORS as readonly string[]).includes(item.toLowerCase())) {
+          disabledWindsorConnectors.add(item.toLowerCase());
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[windsor state load]", err instanceof Error ? err.message : err);
+  }
+}
+
+function saveWindsorState() {
+  try {
+    const dir = path.dirname(WINDSOR_STATE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const tmp = `${WINDSOR_STATE_FILE}.tmp`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ disabledConnectors: Array.from(disabledWindsorConnectors) }, null, 2),
+      { encoding: "utf8", mode: 0o600 }
+    );
+    fs.renameSync(tmp, WINDSOR_STATE_FILE);
+  } catch (err) {
+    console.warn("[windsor state save]", err instanceof Error ? err.message : err);
+  }
+}
+
+function isWindsorConnectorDisabled(connector: string): boolean {
+  return disabledWindsorConnectors.has(connector.toLowerCase().trim());
+}
+
+function setWindsorConnectorDisabled(connector: string, disabled: boolean) {
+  const key = connector.toLowerCase().trim();
+  if (disabled) {
+    disabledWindsorConnectors.add(key);
+  } else {
+    disabledWindsorConnectors.delete(key);
+  }
+  saveWindsorState();
+}
+
+loadWindsorState();
 
 let windsorAccountsCache: { at: number; accounts: WindsorAccount[] } | null = null;
 
@@ -2288,6 +2374,15 @@ async function publishViaWindsor(input: {
   };
   const connector = connectorMap[p];
   if (!connector) return null;
+
+  if (isWindsorConnectorDisabled(connector)) {
+    const label = p === "tiktok" ? "TikTok" : p === "youtube" ? "YouTube" : p === "linkedin" ? "LinkedIn" : p.charAt(0).toUpperCase() + p.slice(1);
+    return {
+      platform: p,
+      published: false,
+      note: `Not posted — ${label} is disconnected in PulsePilot. Re-enable it in Channels when you want to post again.`,
+    };
+  }
 
   const { accounts } = await fetchWindsorAccounts(apiKey);
   const account = accounts.find(
@@ -4618,15 +4713,16 @@ function cleanTextForSpeech(raw: string): string {
     .replace(/\(ID:\s*[^)]+\)/gi, "")
     .replace(/#[a-f0-9]{6,10}\b/gi, "")
     .replace(/^Heard your voice note:\s*"[^"]*"\s*/i, "")
-    .replace(/[`*_~]/g, "")
+    .replace(/^\s*[-•*]\s+/gm, "")
+    .replace(/[`*_~#]/g, "")
     .replace(/\n+/g, ". ")
     .replace(/\s*\.\s*\.\s*/g, ". ")
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length <= 450) return cleaned;
-  const slice = cleaned.slice(0, 447);
+  if (cleaned.length <= 1100) return cleaned;
+  const slice = cleaned.slice(0, 1095);
   const lastStop = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf(" "));
-  return (lastStop > 200 ? slice.slice(0, lastStop) : slice).trim() + ".";
+  return (lastStop > 400 ? slice.slice(0, lastStop) : slice).trim() + ".";
 }
 
 async function synthesizeTelegramAudio(spokenText: string): Promise<Buffer | null> {
@@ -4644,7 +4740,7 @@ async function synthesizeTelegramAudio(spokenText: string): Promise<Buffer | nul
           annotations: [
             {
               type: "speech_metadata",
-              style: "Warm, clear, friendly personal assistant speaking in English",
+              style: "Warm, natural, clear personal assistant speaking conversationally in English",
             },
           ],
         },
@@ -4666,6 +4762,61 @@ async function synthesizeTelegramAudio(spokenText: string): Promise<Buffer | nul
   } catch (err) {
     console.warn("[telegram tts]", err instanceof Error ? err.message : err);
     return null;
+  }
+}
+
+async function convertWavToOggOpus(wavBuffer: Buffer): Promise<Buffer | null> {
+  const id = crypto.randomBytes(6).toString("hex");
+  const tmpDir = os.tmpdir();
+  const inPath = path.join(tmpDir, `pp_tts_${id}.wav`);
+  const outPath = path.join(tmpDir, `pp_tts_${id}.ogg`);
+  try {
+    fs.writeFileSync(inPath, wavBuffer, { mode: 0o600 });
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-i", inPath, "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", "-application", "voip", outPath],
+      { timeout: 20_000 }
+    );
+    if (!fs.existsSync(outPath)) return null;
+    const ogg = fs.readFileSync(outPath);
+    return ogg.byteLength > 0 ? ogg : null;
+  } catch (err) {
+    console.warn("[telegram ffmpeg opus]", err instanceof Error ? err.message : err);
+    return null;
+  } finally {
+    try {
+      if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+async function sendTelegramVoice(chatId: string, oggBuffer: Buffer): Promise<boolean> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token || !chatId || oggBuffer.byteLength === 0) return false;
+  try {
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("voice", new Blob([new Uint8Array(oggBuffer)], { type: "audio/ogg" }), "pulsepilot-voice.ogg");
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendVoice`, {
+      method: "POST",
+      body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || !data.ok) {
+      console.warn("[telegram sendVoice]", data.description || `HTTP ${res.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn("[telegram sendVoice]", err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
@@ -4694,6 +4845,446 @@ async function sendTelegramAudio(chatId: string, wavBuffer: Buffer, caption?: st
   } catch (err) {
     console.warn("[telegram sendAudio]", err instanceof Error ? err.message : err);
     return false;
+  }
+}
+
+async function deliverTelegramReply(input: {
+  chatId: string;
+  replyText: string;
+  voiceOnly: boolean;
+  alsoSpeak?: boolean;
+  eventStatus?: string;
+}): Promise<boolean> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token || !input.chatId || !input.replyText.trim()) return false;
+
+  const trimmed = input.replyText.slice(0, 3900);
+
+  if (input.voiceOnly) {
+    // Strictly voice-note-only reply (no caption, no text message!)
+    const wavBuffer = await synthesizeTelegramAudio(trimmed);
+    if (wavBuffer) {
+      const oggBuffer = await convertWavToOggOpus(wavBuffer);
+      const sentVoice = oggBuffer ? await sendTelegramVoice(input.chatId, oggBuffer) : false;
+      const sentAudio = !sentVoice ? await sendTelegramAudio(input.chatId, wavBuffer) : false;
+      if (sentVoice || sentAudio) {
+        recordTelegramChatTurn("assistant", trimmed);
+        recordTelegramEvent({
+          direction: "out",
+          sender: "PulsePilot",
+          text: sentVoice ? "[Voice note sent]" : "[Audio reply sent]",
+          status: input.eventStatus || "Voice reply",
+        });
+        return true;
+      }
+    }
+    // Only fall back to text if voice synthesis/upload failed completely so the user is not ignored
+    await telegramApi("sendMessage", { chat_id: input.chatId, text: trimmed }).catch(() => {});
+    recordTelegramChatTurn("assistant", trimmed);
+    recordTelegramEvent({
+      direction: "out",
+      sender: "PulsePilot",
+      text: trimmed.slice(0, 240),
+      status: "Voice fallback text",
+    });
+    return true;
+  }
+
+  await telegramApi("sendMessage", { chat_id: input.chatId, text: trimmed });
+  recordTelegramChatTurn("assistant", trimmed);
+  recordTelegramEvent({
+    direction: "out",
+    sender: "PulsePilot",
+    text: trimmed.slice(0, 240),
+    status: input.eventStatus || "Replied",
+  });
+
+  if (input.alsoSpeak) {
+    const wavBuffer = await synthesizeTelegramAudio(trimmed);
+    if (wavBuffer) {
+      const oggBuffer = await convertWavToOggOpus(wavBuffer);
+      const sentVoice = oggBuffer ? await sendTelegramVoice(input.chatId, oggBuffer) : false;
+      const sentAudio = !sentVoice ? await sendTelegramAudio(input.chatId, wavBuffer) : false;
+      if (sentVoice || sentAudio) {
+        recordTelegramEvent({
+          direction: "out",
+          sender: "PulsePilot",
+          text: sentVoice ? "[Voice note sent]" : "[Audio reply sent]",
+          status: "Voice reply",
+        });
+      }
+    }
+  }
+  return true;
+}
+
+interface SocialHealthChannel {
+  channel: string;
+  ok: boolean;
+  status: string;
+  detail: string;
+  fix?: string;
+}
+
+async function runSocialHealthAudit(): Promise<{
+  checkedAt: string;
+  channels: SocialHealthChannel[];
+  errors: SocialHealthChannel[];
+}> {
+  const channels: SocialHealthChannel[] = [];
+  const status = getIntegrationPresence();
+
+  // 1. Facebook
+  try {
+    const fbConn = getOwnerFacebookConnection();
+    const hasFbCreds = Boolean(
+      (fbConn?.pageAccessToken && fbConn?.pageId) ||
+        (process.env["META_PAGE_ACCESS_TOKEN"]?.trim() && process.env["META_PAGE_ID"]?.trim())
+    );
+    if (!hasFbCreds) {
+      channels.push({
+        channel: "Facebook",
+        ok: false,
+        status: "Not connected",
+        detail: process.env["META_APP_ID"]?.trim() && process.env["META_APP_SECRET"]?.trim()
+          ? "OAuth keys ready — tap Connect Facebook in Channels."
+          : "Missing META_APP_SECRET or Page token.",
+        fix: "Open Channels and click Connect Facebook.",
+      });
+    } else {
+      const resolved = await resolveFacebookPageCredentials();
+      if (resolved?.ok) {
+        channels.push({
+          channel: "Facebook",
+          ok: true,
+          status: "Connected",
+          detail: resolved.pageName ? `Page: ${resolved.pageName}` : `Page ID ${resolved.pageId}`,
+        });
+      } else {
+        channels.push({
+          channel: "Facebook",
+          ok: false,
+          status: "Error",
+          detail: resolved?.error || "Could not validate Facebook Page token.",
+          fix: "Reconnect Facebook in Channels (or check META_APP_SECRET on Render).",
+        });
+      }
+    }
+  } catch (err) {
+    channels.push({
+      channel: "Facebook",
+      ok: false,
+      status: "Error",
+      detail: err instanceof Error ? err.message : "Facebook check failed.",
+    });
+  }
+
+  // 2. X (Twitter)
+  if (status.xPhotoReady) {
+    channels.push({
+      channel: "X (Twitter)",
+      ok: true,
+      status: "Connected",
+      detail: "Text, photos & videos ready.",
+    });
+  } else if (status.xPublishReady) {
+    channels.push({
+      channel: "X (Twitter)",
+      ok: true,
+      status: "Partial",
+      detail: "Text-only ready — reconnect X for photo & video uploads.",
+      fix: "Open Channels and click Connect X.",
+    });
+  } else {
+    channels.push({
+      channel: "X (Twitter)",
+      ok: false,
+      status: "Not connected",
+      detail: status.xOAuth2Configured
+        ? "Keys are ready — needs 1-click sign-in."
+        : "Missing X_CLIENT_ID / X_CLIENT_SECRET.",
+      fix: "Open Channels and click Connect X.",
+    });
+  }
+
+  // 3. YouTube
+  const ytConn = getOwnerYouTubeConnection();
+  if (ytConn?.accessToken) {
+    channels.push({
+      channel: "YouTube",
+      ok: true,
+      status: "Connected",
+      detail: ytConn.channelTitle ? `Channel: ${ytConn.channelTitle}` : "Direct YouTube OAuth ready.",
+    });
+  } else {
+    channels.push({
+      channel: "YouTube",
+      ok: false,
+      status: "Not connected",
+      detail: status.youtube
+        ? "Direct keys ready — click Connect YouTube in Channels."
+        : "Missing YouTube OAuth keys.",
+      fix: "Open Channels and click Connect YouTube.",
+    });
+  }
+
+  // 4. Windsor.ai (Threads, TikTok, Instagram, LinkedIn)
+  const windsorKey = process.env["WINDSOR_API_KEY"]?.trim();
+  let windsorAccounts: WindsorAccount[] = [];
+  if (windsorKey) {
+    const fetched = await fetchWindsorAccounts(windsorKey, { forceRefresh: true });
+    windsorAccounts = fetched.accounts;
+    if (fetched.linkedError && !fetched.linkedOk) {
+      channels.push({
+        channel: "Windsor.ai",
+        ok: false,
+        status: "Error",
+        detail: fetched.linkedError,
+        fix: "Check WINDSOR_API_KEY or visit onboard.windsor.ai.",
+      });
+    }
+  } else {
+    channels.push({
+      channel: "Windsor.ai",
+      ok: false,
+      status: "Not configured",
+      detail: "WINDSOR_API_KEY is missing.",
+    });
+  }
+
+  const hasWindsor = (c: string) =>
+    windsorAccounts.some((a) => a.connector.toLowerCase() === c.toLowerCase());
+
+  // 5. Threads
+  if (hasWindsor("threads")) {
+    const acc = windsorAccounts.find((a) => a.connector.toLowerCase() === "threads");
+    channels.push({
+      channel: "Threads",
+      ok: !isWindsorConnectorDisabled("threads"),
+      status: isWindsorConnectorDisabled("threads") ? "Paused" : "Connected",
+      detail: isWindsorConnectorDisabled("threads")
+        ? "Paused in PulsePilot."
+        : `${acc?.name || "Account"} via Windsor.ai`,
+    });
+  } else {
+    channels.push({
+      channel: "Threads",
+      ok: false,
+      status: "Not connected",
+      detail: "Not linked in Windsor.ai right now.",
+      fix: "Link Threads at onboard.windsor.ai.",
+    });
+  }
+
+  // 6. TikTok
+  const ttConn = getOwnerTikTokConnection();
+  if (ttConn?.accessToken) {
+    channels.push({
+      channel: "TikTok",
+      ok: true,
+      status: "Connected",
+      detail: `Direct OAuth (${ttConn.username ? `@${ttConn.username}` : ttConn.displayName})`,
+    });
+  } else if (hasWindsor("tiktok_organic")) {
+    const disabled = isWindsorConnectorDisabled("tiktok_organic");
+    channels.push({
+      channel: "TikTok",
+      ok: !disabled,
+      status: disabled ? "Paused" : "Connected",
+      detail: disabled
+        ? "Paused in PulsePilot."
+        : "Connected via Windsor.ai (reconnect there if linked before Dec 11, 2026).",
+      fix: disabled ? "Tap Reconnect TikTok in Channels." : undefined,
+    });
+  } else {
+    const missingTt: string[] = [];
+    if (!process.env["TIKTOK_CLIENT_KEY"]?.trim()) missingTt.push("TIKTOK_CLIENT_KEY");
+    if (!process.env["TIKTOK_CLIENT_SECRET"]?.trim()) missingTt.push("TIKTOK_CLIENT_SECRET");
+    channels.push({
+      channel: "TikTok",
+      ok: false,
+      status: "Not connected",
+      detail: missingTt.length
+        ? `Not linked in Windsor.ai; Direct TikTok missing ${missingTt.join(" & ")}.`
+        : "Not linked in Windsor.ai; Direct keys ready — click Connect TikTok.",
+      fix: "Link TikTok Organic at onboard.windsor.ai or add TikTok keys and click Connect TikTok.",
+    });
+  }
+
+  // 7. Telegram Bot
+  channels.push({
+    channel: "Telegram",
+    ok: Boolean(process.env["TELEGRAM_BOT_TOKEN"]?.trim() && !lastPollError),
+    status: lastPollError
+      ? "Error"
+      : pollingActive
+      ? "Connected (Live Polling)"
+      : "Configured",
+    detail: lastPollError || (pollingActive ? "Receiving messages 24/7 while server is awake." : "Ready via webhook or polling."),
+  });
+
+  const errors = channels.filter((c) => !c.ok);
+  return { checkedAt: new Date().toISOString(), channels, errors };
+}
+
+function formatHealthReport(
+  audit: { channels: SocialHealthChannel[]; errors: SocialHealthChannel[] },
+  forSpeech: boolean
+): string {
+  const okNames = audit.channels.filter((c) => c.ok).map((c) => c.channel);
+  const bad = audit.errors;
+  if (forSpeech) {
+    if (!bad.length) {
+      return `All ${okNames.length} of your social channels are healthy and connected with no errors right now: ${okNames.join(", ")}.`;
+    }
+    const issueSummary = bad
+      .map((c) => `${c.channel}: ${c.detail}`)
+      .join(". ");
+    return `Here is your social media health check. Working fine: ${okNames.length ? okNames.join(", ") : "none right now"}. Issues found on ${bad.length} channel${bad.length === 1 ? "" : "s"}. ${issueSummary}`;
+  }
+  const lines = [
+    `Social Media Health Check (${okNames.length} OK, ${bad.length} need attention)`,
+    "",
+    ...audit.channels.map(
+      (c) => `${c.ok ? "OK" : "ISSUE"} - ${c.channel}: ${c.detail}${c.fix ? ` Fix: ${c.fix}` : ""}`
+    ),
+  ];
+  return lines.join("\n");
+}
+
+async function fetchWebDevTrends(topic = "website development", forSpeech = false): Promise<string> {
+  const safeTopic = cleanText(topic || "website development", 120);
+  const sources: Array<{ title: string; url: string; source: string; summary?: string }> = [];
+
+  // Fetch live, real-world web dev articles & newly launched builder projects in parallel (< 2s)
+  const devtoPromise = fetch("https://dev.to/api/articles?top=7&per_page=8&tag=webdev", {
+    signal: AbortSignal.timeout(6000),
+  })
+    .then((r) => (r.ok ? r.json() : []))
+    .then((rows: unknown) => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows.slice(0, 6)) {
+        if (!row || typeof row !== "object") continue;
+        const r = row as { title?: string; url?: string; description?: string };
+        if (r.title && r.url) {
+          sources.push({
+            title: cleanText(r.title, 140),
+            url: r.url,
+            source: "DEV.to",
+            summary: r.description ? cleanText(r.description, 160) : undefined,
+          });
+        }
+      }
+    })
+    .catch(() => {});
+
+  const hnPromise = fetch(
+    "https://hn.algolia.com/api/v1/search_by_date?query=web%20OR%20react%20OR%20frontend%20OR%20nextjs%20OR%20css&tags=show_hn&hitsPerPage=6",
+    { signal: AbortSignal.timeout(6000) }
+  )
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data: unknown) => {
+      const hits =
+        data && typeof data === "object" && Array.isArray((data as { hits?: unknown[] }).hits)
+          ? (data as { hits: unknown[] }).hits
+          : [];
+      for (const hit of hits.slice(0, 5)) {
+        if (!hit || typeof hit !== "object") continue;
+        const h = hit as { title?: string; url?: string; objectID?: string };
+        const url =
+          h.url ||
+          (h.objectID ? `https://news.ycombinator.com/item?id=${encodeURIComponent(h.objectID)}` : "");
+        if (h.title && url) {
+          sources.push({
+            title: cleanText(h.title, 140),
+            url,
+            source: "Show HN",
+          });
+        }
+      }
+    })
+    .catch(() => {});
+
+  await Promise.all([devtoPromise, hnPromise]);
+
+  if (!sources.length) {
+    return "I couldn't reach the live web development feeds right now. Please try again shortly.";
+  }
+
+  const digestInput = sources
+    .slice(0, 10)
+    .map((s, i) => `${i + 1}. [${s.source}] ${s.title}${s.summary ? ` — ${s.summary}` : ""}`)
+    .join("\n");
+
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: `Topic focus: ${safeTopic}\n\nLive items from developers right now:\n${digestInput}`,
+        system_instruction: forSpeech
+          ? "You are PulsePilot giving a quick, friendly spoken update on what is trending in website development and what builders are launching right now. Summarize the most interesting items from the list in 4 to 5 natural, conversational sentences. NO markdown, NO bullet symbols, NO URLs."
+          : "You are PulsePilot summarizing what is trending in website development and what builders are launching right now. Write 4 crisp, practical bullet points grounded ONLY in the live items provided (no made-up facts). End with one short takeaway for a web developer.",
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+      });
+      const text = interaction.output_text?.trim() || "";
+      if (text) {
+        if (forSpeech) return cleanTextForSpeech(text);
+        const linkLines = sources.slice(0, 4).map((s) => `- ${s.title} (${s.source}): ${s.url}`);
+        return `${text}\n\nLive Links:\n${linkLines.join("\n")}`;
+      }
+    } catch (err) {
+      console.warn("[webdev trends summarize]", err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Honest fallback using real fetched titles directly if Gemini is unavailable
+  if (forSpeech) {
+    const topTitles = sources.slice(0, 4).map((s) => s.title).join(". ");
+    return cleanTextForSpeech(`Here is what developers are talking about and building right now. ${topTitles}`);
+  }
+  return [
+    "Trending in Web Development Right Now:",
+    "",
+    ...sources.slice(0, 5).map((s) => `- [${s.source}] ${s.title}\n  ${s.url}`),
+  ].join("\n");
+}
+
+let lastAlertedErrorKeys = new Set<string>();
+let healthMonitorBusy = false;
+
+async function runBackgroundHealthMonitor() {
+  if (healthMonitorBusy) return;
+  const appUrl = (process.env.APP_URL || "").trim();
+  if (process.env.TELEGRAM_DISABLE_POLLING === "true" || appUrl.includes("ais-dev-")) return;
+  const ownerChat = process.env.TELEGRAM_OWNER_CHAT_ID?.trim() || "";
+  if (!ownerChat || !process.env.TELEGRAM_BOT_TOKEN?.trim()) return;
+
+  healthMonitorBusy = true;
+  try {
+    const audit = await runSocialHealthAudit();
+    const currentKeys = new Set(audit.errors.map((e) => `${e.channel}::${e.status}`));
+    const brandNew = audit.errors.filter((e) => !lastAlertedErrorKeys.has(`${e.channel}::${e.status}`));
+    lastAlertedErrorKeys = currentKeys;
+    if (brandNew.length > 0) {
+      const msg = [
+        "Social Media Alert from PulsePilot",
+        "",
+        ...brandNew.map((e) => `- ${e.channel}: ${e.detail}${e.fix ? ` (${e.fix})` : ""}`),
+      ].join("\n");
+      await telegramApi("sendMessage", { chat_id: ownerChat, text: msg.slice(0, 3900) }).catch(() => {});
+      recordTelegramEvent({
+        direction: "out",
+        sender: "PulsePilot Monitor",
+        text: `Alerted ${brandNew.length} channel issue(s)`,
+        status: "Health alert",
+      });
+    }
+  } catch (err) {
+    console.warn("[health monitor]", err instanceof Error ? err.message : err);
+  } finally {
+    healthMonitorBusy = false;
   }
 }
 
@@ -4850,16 +5441,19 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
     if (transcribed.error || !transcribed.text) {
       const errMsg =
         transcribed.error ||
-        "I couldn't understand that voice note. Please try again or send a text message.";
+        "I couldn't understand that voice note. Please try again.";
       recordTelegramEvent({
         direction: "in",
         sender,
         text: "[Voice note] Could not transcribe",
         status: "Voice failed",
       });
-      if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
-        await telegramApi("sendMessage", { chat_id: chatId, text: errMsg }).catch(() => {});
-      }
+      await deliverTelegramReply({
+        chatId,
+        replyText: errMsg,
+        voiceOnly: true,
+        eventStatus: "Voice reply",
+      });
       return;
     }
     voiceTranscript = transcribed.text;
@@ -4892,14 +5486,20 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       "PulsePilot Telegram Control Center",
       "",
       "You can talk to me in plain English, send voice notes, or send any photo/video!",
-      "- Post now: Send a photo or video + 'post this on Facebook and Threads'",
-      "- Voice note: Hold the mic button and speak your English instruction (e.g. 'post that video on YouTube and Threads')",
-      "- Schedule a post: Send a video + 'post this tomorrow at 6pm UTC on YouTube and TikTok'",
-      "- Set a reminder: 'Remind me in 2 hours to film a reel'",
-      "- /scheduled — View upcoming scheduled posts & reminders",
-      "- /cancel <id> — Cancel a scheduled post or reminder",
-      "- /status — Check connected AI, social channels & Cloudflare",
+      "- Voice note: Hold the mic and speak — I reply strictly with a voice note (no text).",
+      "- Check errors: /errors (or ask 'check errors on my social media')",
+      "- Web dev trends: /trends (or ask 'what is trending in web development')",
+      "- Schedule anything: 'in 30 mins remind me to...', 'in 30 mins check my errors', or 'in 30 mins send web dev trends'",
+      "- Post now: Send a photo or video + 'post this on Threads and YouTube'",
+      "- /scheduled — View upcoming scheduled tasks & posts",
+      "- /cancel <id> — Cancel a scheduled item",
+      "- /status — Quick status overview",
     ].join("\n");
+  } else if (!hasMedia && (lower === "/errors" || lower === "/health" || lower === "/check")) {
+    const audit = await runSocialHealthAudit();
+    reply = formatHealthReport(audit, Boolean(incomingVoice));
+  } else if (!hasMedia && (lower === "/trends" || lower === "/webdev")) {
+    reply = await fetchWebDevTrends("website development", Boolean(incomingVoice));
   } else if (!hasMedia && (lower === "/scheduled" || lower === "/reminders")) {
     const pending = telegramScheduledJobs.filter(
       (j) => j.status === "pending" && j.chatId === chatId
@@ -4920,6 +5520,10 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
           const what =
             j.kind === "reminder"
               ? "Reminder"
+              : j.kind === "health_check"
+              ? "Social error check"
+              : j.kind === "trends"
+              ? "Web dev trends update"
               : `Scheduled ${j.mediaType || "text"} post (${j.targetPlatforms.map(formatPlatformLabel).join(", ")})`;
           const preview = j.caption.replace(/\s+/g, " ").trim().slice(0, 60);
           return `- #${j.id} | ${what}\n  When: ${formatScheduleTimeUtc(j.scheduledFor)}\n  Text: "${preview}${j.caption.length > 60 ? "..." : ""}"`;
@@ -4970,7 +5574,7 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       `Facebook: ${status.meta ? "Token saved (or link Facebook Organic in Windsor.ai)" : "Link Facebook Organic in Windsor.ai"}`,
       `X / Twitter: ${xStatus}`,
       `YouTube: ${getOwnerYouTubeConnection()?.accessToken ? "Connected directly + Windsor.ai" : status.windsor ? "Ready via Windsor.ai (link upload)" : status.youtube ? "Keys ready — click Connect YouTube" : "Needs keys"}`,
-      `TikTok: ${status.windsor ? "Ready via Windsor.ai (videos & photos)" : status.tiktok ? "Configured" : "Needs keys"}`,
+      `TikTok: ${getOwnerTikTokConnection()?.accessToken ? "Connected directly" : isWindsorConnectorDisabled("tiktok_organic") ? "Disconnected in PulsePilot" : status.windsor ? "Ready via Windsor.ai (videos & photos)" : status.tiktok ? "Configured" : "Needs keys"}`,
       `LinkedIn: ${status.linkedin ? "Configured" : "Link in Windsor.ai"}`,
       `Cloudflare Pages: ${status.cloudflare ? "Connected" : "Needs keys"}`,
       `Media Inbox: ${telegramMediaInbox.length} item(s)`,
@@ -5017,14 +5621,17 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
           ]
             .filter(Boolean)
             .join("\n\n"),
-          system_instruction: `You are PulsePilot, an AI social media manager replying inside Telegram in natural, friendly English (matching the user's language if they write in another language).
+          system_instruction: `You are PulsePilot, an AI social media manager and web development research assistant replying inside Telegram in natural, friendly English (matching the user's language if they write in another language).
+${incomingVoice ? "VOICE NOTE MODE: The user sent a voice note, so your reply will be spoken aloud as a voice note with NO text. Write naturally in plain, warm spoken sentences with zero markdown, zero bullet points, and zero URLs." : ""}
 Rules:
-1. DIRECT PUBLISHING (NO WEBSITE APPROVAL): The user controls everything straight from Telegram. Whenever they send a photo, video, OR text write-up with an instruction to post it (e.g. "post this", "publish this", "upload this", "share on Facebook", "post this caption: ..."), ALWAYS classify intent as "post_all", "post_platforms", or "publish_latest" — never tell them to open the website to approve or publish!
-2. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x". If they say "all", "everywhere", or give no specific platform while asking to post, use "post_all".
-3. Preserve the user's requested caption faithfully in "caption" (strip only the command words like "post this on Facebook with caption:"). If they give a follow-up caption for the latest media, put the NEW caption in "caption".
-4. SCHEDULING & REMINDERS: If the user specifies a future date or time to post or be reminded (e.g. "tomorrow at 6pm", "in 2 hours", "on Friday at 9am", "at 14:30"), calculate the exact future UTC ISO 8601 timestamp (e.g. "2026-12-31T18:00:00Z") relative to Current UTC time and put it in "scheduledFor". If no future time is requested, set "scheduledFor" to "".
-5. Use "edit_image" ONLY if they explicitly ask to adjust lighting/crop/filter/overlay without posting right now. Use "remind" for reminders without media. Use "chat" only for questions/conversation.
-6. CRITICAL HONESTY RULE: NEVER claim or imply that a post was already published, sent, or is live on X, Facebook, or any other platform! Our server runs the real API calls (or schedules them) right after your reply and automatically appends the exact live feedback receipt.`,
+1. DIRECT PUBLISHING (NO WEBSITE APPROVAL): Whenever the user sends a photo, video, OR text write-up with an instruction to post it, classify intent as "post_all", "post_platforms", or "publish_latest".
+2. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x".
+3. Preserve the user's requested caption faithfully in "caption".
+4. SCHEDULING & REMINDERS: If the user specifies a future date or time (e.g. "in the next 30 mins", "in 30 minutes", "tomorrow at 6pm", "in 2 hours"), calculate the exact future UTC ISO 8601 timestamp relative to Current UTC time and put it in "scheduledFor". If no future time is requested, set "scheduledFor" to "".
+5. SOCIAL ERRORS: Use "check_errors" whenever the user asks about errors, what is broken, what is connected, channel health, or why a social account isn't working (works both right now AND scheduled for later!).
+6. WEB DEV TRENDS: Use "webdev_trends" whenever the user asks what is trending in web development / website development, latest frameworks, AI coding tools, or what developers are building (works both right now AND scheduled for later!).
+7. Use "edit_image" ONLY if they explicitly ask to edit lighting/crop/filter/overlay without posting right now. Use "remind" for reminders without media. Use "chat" only for general conversation.
+8. CRITICAL HONESTY RULE: NEVER claim or imply that a post was already published or live — our server runs the real API calls right after your reply.`,
           generation_config: { thinking_level: "minimal" },
           store: false,
           response_format: {
@@ -5035,7 +5642,7 @@ Rules:
               properties: {
                 intent: {
                   type: "string",
-                  enum: ["post_all", "post_platforms", "publish_latest", "edit_image", "remind", "chat"],
+                  enum: ["post_all", "post_platforms", "publish_latest", "edit_image", "remind", "check_errors", "webdev_trends", "chat"],
                 },
                 title: { type: "string" },
                 caption: { type: "string" },
@@ -5075,10 +5682,12 @@ Rules:
           ? allPlatforms
           : mergedTargets;
 
-      const scheduledIso = parseFutureScheduleIso(parsed.scheduledFor);
+      const scheduledIso =
+        parseFutureScheduleIso(parsed.scheduledFor) || parseRelativeScheduleFallback(text);
       const explicitHold = hasExplicitHoldOrEdit(text);
       const textWantsPost = hasDirectPostInstruction(text);
       const publishReceiptBlocks: string[] = [];
+      let overrideReply: string | null = null;
 
       if (hasMedia) {
         const item: TelegramMediaItem = {
@@ -5162,6 +5771,44 @@ Rules:
             })
           );
         }
+      } else if (parsed.intent === "check_errors") {
+        if (scheduledIso) {
+          const job = enqueueTelegramJob({
+            kind: "health_check",
+            chatId,
+            title: "Social Media Error Check",
+            caption: cleanText(text, 400),
+            targetPlatforms: [],
+            replyAsVoice: Boolean(incomingVoice),
+            scheduledFor: scheduledIso,
+          });
+          overrideReply = incomingVoice
+            ? `Got it. I will run a full social media error check at ${formatScheduleTimeUtc(job.scheduledFor)} and send you a voice update right here.`
+            : `Scheduled social media error check (#${job.id}) for ${formatScheduleTimeUtc(job.scheduledFor)}. Send /cancel ${job.id} to cancel.`;
+        } else {
+          const audit = await runSocialHealthAudit();
+          overrideReply = formatHealthReport(audit, Boolean(incomingVoice));
+        }
+      } else if (parsed.intent === "webdev_trends") {
+        if (scheduledIso) {
+          const job = enqueueTelegramJob({
+            kind: "trends",
+            chatId,
+            title: "Web Development Trends Update",
+            caption: cleanText(parsed.caption || text || "website development", 300),
+            targetPlatforms: [],
+            replyAsVoice: Boolean(incomingVoice),
+            scheduledFor: scheduledIso,
+          });
+          overrideReply = incomingVoice
+            ? `Done. I will check what is trending in website development at ${formatScheduleTimeUtc(job.scheduledFor)} and send you a voice update right here.`
+            : `Scheduled web development trend briefing (#${job.id}) for ${formatScheduleTimeUtc(job.scheduledFor)}. Send /cancel ${job.id} to cancel.`;
+        } else {
+          overrideReply = await fetchWebDevTrends(
+            parsed.caption || "website development",
+            Boolean(incomingVoice)
+          );
+        }
       } else if (parsed.intent === "remind") {
         const noteText = cleanText(parsed.caption || parsed.title || text, 1000);
         if (scheduledIso) {
@@ -5171,19 +5818,22 @@ Rules:
             title: cleanText(parsed.title || "Reminder", 200),
             caption: noteText || "Time for your scheduled task!",
             targetPlatforms: [],
+            replyAsVoice: Boolean(incomingVoice),
             scheduledFor: scheduledIso,
           });
           publishReceiptBlocks.push(
-            [
-              `Reminder scheduled (#${job.id})`,
-              `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
-              `Note: "${job.caption.slice(0, 160)}"`,
-              `Send /cancel ${job.id} anytime to cancel.`,
-            ].join("\n")
+            incomingVoice
+              ? `Reminder scheduled for ${formatScheduleTimeUtc(job.scheduledFor)}. I will remind you by voice then.`
+              : [
+                  `Reminder scheduled (#${job.id})`,
+                  `When: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+                  `Note: "${job.caption.slice(0, 160)}"`,
+                  `Send /cancel ${job.id} anytime to cancel.`,
+                ].join("\n")
           );
         } else {
           publishReceiptBlocks.push(
-            'Please include a date or time (for example: "remind me in 2 hours" or "tomorrow at 9am UTC") so I know when to message you!'
+            'Please include a date or time (for example: "remind me in 30 minutes" or "tomorrow at 9am UTC") so I know when to message you!'
           );
         }
       } else if (parsed.intent === "edit_image" && latestItem) {
@@ -5366,9 +6016,12 @@ Rules:
             ? "Got it! Handling your post straight from Telegram:"
             : "Got your media! Reply with where to post it and what caption to use (for example: 'post this on Threads and YouTube with caption: ...') and I'll publish it right here — no website approval needed."
           : "Got it!");
-      reply = publishReceiptBlocks.length
-        ? `${baseReply}\n\n${publishReceiptBlocks.join("\n\n")}`
-        : baseReply;
+      reply =
+        overrideReply !== null
+          ? overrideReply
+          : publishReceiptBlocks.length
+          ? `${baseReply}\n\n${publishReceiptBlocks.join("\n\n")}`
+          : baseReply;
     } else if (hasMedia) {
       const fallbackItem: TelegramMediaItem = {
         id: crypto.randomUUID(),
@@ -5436,34 +6089,11 @@ Rules:
   }
 
   if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
-    const voiceHeader = voiceTranscript
-      ? `Heard your voice note: "${voiceTranscript.slice(0, 320)}"\n\n`
-      : "";
-    const trimmedReply = `${voiceHeader}${reply}`.slice(0, 3900);
-    await telegramApi("sendMessage", { chat_id: chatId, text: trimmedReply });
-
-    const shouldSpeak = Boolean(incomingVoice) || wantsAudioReply(text);
-    if (shouldSpeak) {
-      const wavBuffer = await synthesizeTelegramAudio(reply);
-      if (wavBuffer) {
-        const sentAudio = await sendTelegramAudio(chatId, wavBuffer);
-        if (sentAudio) {
-          recordTelegramEvent({
-            direction: "out",
-            sender: "PulsePilot",
-            text: "[Audio reply sent]",
-            status: "Voice reply",
-          });
-        }
-      }
-    }
-
-    recordTelegramChatTurn("assistant", trimmedReply);
-    recordTelegramEvent({
-      direction: "out",
-      sender: "PulsePilot",
-      text: trimmedReply.slice(0, 240),
-      status: "Replied",
+    await deliverTelegramReply({
+      chatId,
+      replyText: reply,
+      voiceOnly: Boolean(incomingVoice),
+      alsoSpeak: !incomingVoice && wantsAudioReply(text),
     });
   }
 }
@@ -5492,24 +6122,55 @@ async function runDueTelegramJobs() {
       const destChatId = job.chatId || process.env.TELEGRAM_OWNER_CHAT_ID?.trim() || "";
       try {
         if (job.kind === "reminder") {
-          const reminderMsg = [
-            `Reminder (#${job.id})`,
-            job.caption,
-            "",
-            `Scheduled for: ${formatScheduleTimeUtc(job.scheduledFor)}`,
-          ].join("\n");
+          const reminderMsg = job.replyAsVoice
+            ? `Hey, here is your scheduled reminder. ${job.caption}`
+            : [
+                `Reminder (#${job.id})`,
+                job.caption,
+                "",
+                `Scheduled for: ${formatScheduleTimeUtc(job.scheduledFor)}`,
+              ].join("\n");
           if (destChatId) {
-            await telegramApi("sendMessage", { chat_id: destChatId, text: reminderMsg.slice(0, 3900) });
-            recordTelegramEvent({
-              direction: "out",
-              sender: "PulsePilot",
-              text: `Sent reminder #${job.id}: ${job.caption.slice(0, 180)}`,
-              status: "Reminder sent",
+            await deliverTelegramReply({
+              chatId: destChatId,
+              replyText: reminderMsg,
+              voiceOnly: Boolean(job.replyAsVoice),
+              eventStatus: "Reminder sent",
             });
           }
           job.status = "done";
           job.executedAt = new Date().toISOString();
           job.summary = "Reminder delivered to Telegram.";
+        } else if (job.kind === "health_check") {
+          const audit = await runSocialHealthAudit();
+          const report = formatHealthReport(audit, Boolean(job.replyAsVoice));
+          if (destChatId) {
+            await deliverTelegramReply({
+              chatId: destChatId,
+              replyText: report,
+              voiceOnly: Boolean(job.replyAsVoice),
+              eventStatus: "Health check sent",
+            });
+          }
+          job.status = "done";
+          job.executedAt = new Date().toISOString();
+          job.summary = `Checked ${audit.channels.length} channels (${audit.errors.length} issue(s)).`;
+        } else if (job.kind === "trends") {
+          const briefing = await fetchWebDevTrends(
+            job.caption || "website development",
+            Boolean(job.replyAsVoice)
+          );
+          if (destChatId) {
+            await deliverTelegramReply({
+              chatId: destChatId,
+              replyText: briefing,
+              voiceOnly: Boolean(job.replyAsVoice),
+              eventStatus: "Trends update sent",
+            });
+          }
+          job.status = "done";
+          job.executedAt = new Date().toISOString();
+          job.summary = "Web development trends delivered.";
         } else {
           const safeFileId =
             job.fileId && TELEGRAM_FILE_ID_RE.test(job.fileId) ? job.fileId : undefined;
@@ -5541,13 +6202,11 @@ async function runDueTelegramJobs() {
           }).slice(0, 3900);
 
           if (destChatId) {
-            await telegramApi("sendMessage", { chat_id: destChatId, text: feedbackMsg });
-            recordTelegramChatTurn("assistant", feedbackMsg);
-            recordTelegramEvent({
-              direction: "out",
-              sender: "PulsePilot",
-              text: `Scheduled #${job.id}: ${job.summary}`,
-              status: okCount > 0 ? "Scheduled post sent" : "Scheduled post failed",
+            await deliverTelegramReply({
+              chatId: destChatId,
+              replyText: feedbackMsg,
+              voiceOnly: Boolean(job.replyAsVoice),
+              eventStatus: okCount > 0 ? "Scheduled post sent" : "Scheduled post failed",
             });
           }
         }
@@ -6277,13 +6936,17 @@ app.get("/api/windsor/status", async (req, res) => {
       actionsByConnector[k] = { ...v, actions: [...v.actions] };
     }
 
-    const accounts = Array.from(accountsMap.values());
+    const accounts = Array.from(accountsMap.values()).map((acc) => ({
+      ...acc,
+      enabled: !isWindsorConnectorDisabled(acc.connector),
+    }));
     const anyActionsOk = Object.values(actionsByConnector).some((x) => x.ok);
 
     res.json({
       configured: true,
       connected: linkedOk || allOk || anyActionsOk,
       accounts,
+      disabledConnectors: Array.from(disabledWindsorConnectors),
       actionsByConnector,
       linkedError: linkedError || undefined,
     });
@@ -6325,6 +6988,98 @@ app.get("/api/windsor/actions/:connector", async (req, res) => {
     return res.status(502).json({
       connector,
       error: redactKey(err instanceof Error ? err.message : "Network error"),
+    });
+  }
+});
+
+app.post("/api/windsor/connectors/:connector/toggle", (req, res) => {
+  if (!isAllowedXOrigin(req.headers.origin)) {
+    return res.status(403).json({ error: "Forbidden origin" });
+  }
+  const connector = cleanText(req.params.connector, 64).toLowerCase();
+  if (!(WINDSOR_SOCIAL_CONNECTORS as readonly string[]).includes(connector)) {
+    return res.status(400).json({ error: "Unsupported Windsor connector." });
+  }
+  const body = (req.body || {}) as { enabled?: unknown; disabled?: unknown };
+  let nextDisabled: boolean;
+  if (typeof body.disabled === "boolean") {
+    nextDisabled = body.disabled;
+  } else if (typeof body.enabled === "boolean") {
+    nextDisabled = !body.enabled;
+  } else {
+    nextDisabled = !isWindsorConnectorDisabled(connector);
+  }
+  setWindsorConnectorDisabled(connector, nextDisabled);
+  return res.json({
+    ok: true,
+    connector,
+    enabled: !nextDisabled,
+    disabledConnectors: Array.from(disabledWindsorConnectors),
+  });
+});
+
+app.get("/api/windsor/diagnose/:connector", async (req, res) => {
+  const apiKey = process.env["WINDSOR_API_KEY"]?.trim();
+  if (!apiKey) {
+    return res.status(400).json({ error: "WINDSOR_API_KEY is not configured." });
+  }
+  const connector = cleanText(req.params.connector, 64).toLowerCase();
+  if (!(WINDSOR_SOCIAL_CONNECTORS as readonly string[]).includes(connector)) {
+    return res.status(400).json({ error: "Unsupported Windsor connector." });
+  }
+  const fieldsByConnector: Record<string, string> = {
+    tiktok_organic: "account_id,account_name,video_id,video_create_datetime",
+    youtube: "account_id,account_name,video_id",
+    threads: "account_id,account_name",
+    instagram: "account_id,account_name",
+    facebook_organic: "account_id,account_name",
+    linkedin_organic: "account_id,account_name",
+    twitter: "account_id,account_name",
+  };
+  const fields = fieldsByConnector[connector] || "account_id,account_name";
+  try {
+    const r = await fetch(
+      `https://connectors.windsor.ai/${encodeURIComponent(connector)}?api_key=${encodeURIComponent(apiKey)}&fields=${encodeURIComponent(fields)}&date_preset=last_30d`
+    );
+    const text = await r.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(obj?.data)
+      ? (obj?.data as unknown[])
+      : null;
+    const errorDetail =
+      obj && !rows
+        ? redactWindsorKey(
+            cleanText(
+              String(obj.error || obj.detail || obj.message || JSON.stringify(obj)),
+              400
+            ),
+            apiKey
+          )
+        : !r.ok
+        ? redactWindsorKey(cleanText(text, 400), apiKey)
+        : undefined;
+    return res.json({
+      connector,
+      disabledInPulsePilot: isWindsorConnectorDisabled(connector),
+      httpStatus: r.status,
+      ok: r.ok && !errorDetail,
+      rowCount: rows ? rows.length : 0,
+      error: errorDetail || null,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      connector,
+      disabledInPulsePilot: isWindsorConnectorDisabled(connector),
+      ok: false,
+      error: redactWindsorKey(err instanceof Error ? err.message : "Network error", apiKey),
     });
   }
 });
@@ -6394,6 +7149,31 @@ app.post("/api/social/publish-all", async (req, res) => {
   res.json({ ok: true, results });
 });
 
+app.get("/api/social/health", async (_req, res) => {
+  try {
+    const audit = await runSocialHealthAudit();
+    res.json({ ok: true, ...audit });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not run social health check.",
+    });
+  }
+});
+
+app.get("/api/trends/webdev", async (req, res) => {
+  const topic = typeof req.query["topic"] === "string" ? req.query["topic"] : "website development";
+  try {
+    const briefing = await fetchWebDevTrends(topic, false);
+    res.json({ ok: true, topic: cleanText(topic, 120), briefing });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not fetch web development trends.",
+    });
+  }
+});
+
 // Unknown API routes return JSON 404
 app.use("/api", (req, res) => {
   res.status(404).json({ error: "API route not found." });
@@ -6424,7 +7204,9 @@ async function start() {
     console.log(`PulsePilot running at http://${HOST}:${PORT}`);
     void bootstrapTelegramSync();
     setTimeout(() => void runDueTelegramJobs(), 5_000);
-    setInterval(() => void runDueTelegramJobs(), 30_000);
+    setInterval(() => void runDueTelegramJobs(), 15_000);
+    setTimeout(() => void runBackgroundHealthMonitor(), 30_000);
+    setInterval(() => void runBackgroundHealthMonitor(), 6 * 60 * 60 * 1000);
   });
 }
 
