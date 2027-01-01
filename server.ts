@@ -3127,9 +3127,13 @@ function formatPublishReceiptLines(results: PublishResult[]): string {
     .map((r) => {
       const label = formatPlatformLabel(r.platform);
       if (r.published) {
-        return `- ${label}: Posted live${r.externalId ? ` (ID: ${r.externalId})` : ""} — ${r.note}`;
+        return `- ${label}: Live${r.externalId ? ` (${r.externalId})` : ""}`;
       }
-      return `- ${label}: Not posted — ${r.note}`;
+      const cleanNote = (r.note || "Failed")
+        .replace(/^(?:Not posted\s*[—–-]\s*)+/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      return `- ${label}: ${cleanNote.slice(0, 140)}`;
     })
     .join("\n");
 }
@@ -3142,33 +3146,20 @@ function formatTelegramPublishFeedback(input: {
   scheduledFor?: string;
   jobId?: string;
 }): string {
-  const succeeded = input.results.filter((r) => r.published).length;
+  const okList = input.results.filter((r) => r.published);
+  const failList = input.results.filter((r) => !r.published);
   const total = input.results.length;
-  const kindLabel =
-    input.mediaType === "video"
-      ? "Video post"
-      : input.mediaType === "photo"
-      ? "Photo post"
-      : "Text post";
-  const previewRaw = (input.caption || input.title || "").replace(/\s+/g, " ").trim();
-  const preview =
-    previewRaw.length > 140 ? `${previewRaw.slice(0, 137)}...` : previewRaw || "(no caption)";
+  const okNames = okList.map((r) => formatPlatformLabel(r.platform)).join(", ");
   const header = input.scheduledFor
-    ? `Scheduled ${kindLabel} report${input.jobId ? ` (#${input.jobId})` : ""}`
-    : `Post feedback — ${kindLabel}`;
-  const summaryLine =
-    succeeded === 0
-      ? `Result: 0 of ${total} platform(s) posted.`
-      : `Result: Posted to ${succeeded} of ${total} platform(s).`;
+    ? `Scheduled (#${input.jobId || ""}) — ${okList.length}/${total} posted`
+    : `Posted ${okList.length}/${total}`;
 
-  return [
-    header,
-    `What was posted: "${preview}"`,
-    summaryLine,
-    "",
-    "Platform details:",
-    formatPublishReceiptLines(input.results),
-  ].join("\n");
+  const lines: string[] = [okNames ? `${header}: ${okNames}` : header];
+  if (failList.length > 0) {
+    lines.push("Failed:");
+    lines.push(formatPublishReceiptLines(failList));
+  }
+  return lines.join("\n");
 }
 
 const app = express();
@@ -3254,6 +3245,22 @@ app.get("/api/media/relay/:tokenAndExt", async (req, res) => {
 // ---------------------------------------------------------------------------
 // 1. System Status & Integrations Overview (presence flags only, never values)
 // ---------------------------------------------------------------------------
+// Lightweight keep-alive & scheduler tick endpoints for 24/7 external monitors (UptimeRobot / cron-job.org)
+app.get("/api/ping", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, ts: new Date().toISOString() });
+  setImmediate(() => {
+    void runDueTelegramJobs().catch(() => {});
+  });
+});
+
+app.get("/api/cron/tick", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  await runDueTelegramJobs().catch(() => {});
+  const pendingJobs = telegramScheduledJobs.filter((j) => j.status === "pending").length;
+  res.json({ ok: true, pendingJobs, ts: new Date().toISOString() });
+});
+
 app.get("/api/system/status", (req, res) => {
   res.json({
     ok: true,
@@ -4702,7 +4709,7 @@ async function transcribeTelegramVoice(
 }
 
 function wantsAudioReply(raw: string): boolean {
-  return /\b(reply (in|with) (audio|voice)|send (me )?(a )?(voice|audio)( note| reply| message)?|voice reply|audio reply|speak (it|this|to me)|read (it|this) (out|aloud)|in audio|by voice)\b/i.test(
+  return /\b(reply (in|with) (audio|voice)|use (?:a )?(?:voice|audio)(?: note)?|send (me )?(a )?(voice|audio)( note| reply| message)?|voice note|voice reply|audio reply|speak (it|this|to me)|read (it|this) (out|aloud)|in audio|by voice|call me)\b/i.test(
     raw
   );
 }
@@ -4719,10 +4726,10 @@ function cleanTextForSpeech(raw: string): string {
     .replace(/\s*\.\s*\.\s*/g, ". ")
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length <= 1100) return cleaned;
-  const slice = cleaned.slice(0, 1095);
+  if (cleaned.length <= 450) return cleaned;
+  const slice = cleaned.slice(0, 445);
   const lastStop = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf(" "));
-  return (lastStop > 400 ? slice.slice(0, lastStop) : slice).trim() + ".";
+  return (lastStop > 180 ? slice.slice(0, lastStop) : slice).trim() + ".";
 }
 
 async function synthesizeTelegramAudio(spokenText: string): Promise<Buffer | null> {
@@ -4774,8 +4781,25 @@ async function convertWavToOggOpus(wavBuffer: Buffer): Promise<Buffer | null> {
     fs.writeFileSync(inPath, wavBuffer, { mode: 0o600 });
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-i", inPath, "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", "-application", "voip", outPath],
-      { timeout: 20_000 }
+      [
+        "-y",
+        "-i",
+        inPath,
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libopus",
+        "-compression_level",
+        "0",
+        "-b:a",
+        "24k",
+        "-application",
+        "voip",
+        outPath,
+      ],
+      { timeout: 12_000 }
     );
     if (!fs.existsSync(outPath)) return null;
     const ogg = fs.readFileSync(outPath);
@@ -4861,6 +4885,8 @@ async function deliverTelegramReply(input: {
   const trimmed = input.replyText.slice(0, 3900);
 
   if (input.voiceOnly) {
+    // Keep Telegram showing "recording voice..." while TTS synthesizes and uploads
+    void telegramApi("sendChatAction", { chat_id: input.chatId, action: "record_voice" }).catch(() => {});
     // Strictly voice-note-only reply (no caption, no text message!)
     const wavBuffer = await synthesizeTelegramAudio(trimmed);
     if (wavBuffer) {
@@ -4900,6 +4926,7 @@ async function deliverTelegramReply(input: {
   });
 
   if (input.alsoSpeak) {
+    void telegramApi("sendChatAction", { chat_id: input.chatId, action: "record_voice" }).catch(() => {});
     const wavBuffer = await synthesizeTelegramAudio(trimmed);
     if (wavBuffer) {
       const oggBuffer = await convertWavToOggOpus(wavBuffer);
@@ -4926,56 +4953,75 @@ interface SocialHealthChannel {
   fix?: string;
 }
 
-async function runSocialHealthAudit(): Promise<{
+type SocialHealthAudit = {
   checkedAt: string;
   channels: SocialHealthChannel[];
   errors: SocialHealthChannel[];
-}> {
+};
+
+const SOCIAL_HEALTH_CACHE_MS = 45_000;
+let socialHealthCache: { at: number; data: SocialHealthAudit } | null = null;
+
+async function runSocialHealthAudit(options?: { forceRefresh?: boolean }): Promise<SocialHealthAudit> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!forceRefresh && socialHealthCache && Date.now() - socialHealthCache.at < SOCIAL_HEALTH_CACHE_MS) {
+    return socialHealthCache.data;
+  }
+
   const channels: SocialHealthChannel[] = [];
   const status = getIntegrationPresence();
+  const fbConn = getOwnerFacebookConnection();
+  const hasFbCreds = Boolean(
+    (fbConn?.pageAccessToken && fbConn?.pageId) ||
+      (process.env["META_PAGE_ACCESS_TOKEN"]?.trim() && process.env["META_PAGE_ID"]?.trim())
+  );
+  const windsorKey = process.env["WINDSOR_API_KEY"]?.trim();
+
+  // Run slow network checks (Facebook Graph + Windsor.ai) in parallel
+  const [fbResult, windsorResult] = await Promise.all([
+    hasFbCreds
+      ? resolveFacebookPageCredentials().catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : "Facebook check failed.",
+          pageId: "",
+          pageName: undefined,
+        }))
+      : Promise.resolve(null),
+    windsorKey
+      ? fetchWindsorAccounts(windsorKey, { forceRefresh }).catch((err) => ({
+          accounts: [] as WindsorAccount[],
+          linkedOk: false,
+          linkedError: err instanceof Error ? err.message : "Windsor.ai check failed.",
+        }))
+      : Promise.resolve(null),
+  ]);
 
   // 1. Facebook
-  try {
-    const fbConn = getOwnerFacebookConnection();
-    const hasFbCreds = Boolean(
-      (fbConn?.pageAccessToken && fbConn?.pageId) ||
-        (process.env["META_PAGE_ACCESS_TOKEN"]?.trim() && process.env["META_PAGE_ID"]?.trim())
-    );
-    if (!hasFbCreds) {
-      channels.push({
-        channel: "Facebook",
-        ok: false,
-        status: "Not connected",
-        detail: process.env["META_APP_ID"]?.trim() && process.env["META_APP_SECRET"]?.trim()
+  if (!hasFbCreds) {
+    channels.push({
+      channel: "Facebook",
+      ok: false,
+      status: "Not connected",
+      detail:
+        process.env["META_APP_ID"]?.trim() && process.env["META_APP_SECRET"]?.trim()
           ? "OAuth keys ready — tap Connect Facebook in Channels."
           : "Missing META_APP_SECRET or Page token.",
-        fix: "Open Channels and click Connect Facebook.",
-      });
-    } else {
-      const resolved = await resolveFacebookPageCredentials();
-      if (resolved?.ok) {
-        channels.push({
-          channel: "Facebook",
-          ok: true,
-          status: "Connected",
-          detail: resolved.pageName ? `Page: ${resolved.pageName}` : `Page ID ${resolved.pageId}`,
-        });
-      } else {
-        channels.push({
-          channel: "Facebook",
-          ok: false,
-          status: "Error",
-          detail: resolved?.error || "Could not validate Facebook Page token.",
-          fix: "Reconnect Facebook in Channels (or check META_APP_SECRET on Render).",
-        });
-      }
-    }
-  } catch (err) {
+      fix: "Open Channels and click Connect Facebook.",
+    });
+  } else if (fbResult?.ok) {
+    channels.push({
+      channel: "Facebook",
+      ok: true,
+      status: "Connected",
+      detail: fbResult.pageName ? `Page: ${fbResult.pageName}` : `Page ID ${fbResult.pageId}`,
+    });
+  } else {
     channels.push({
       channel: "Facebook",
       ok: false,
       status: "Error",
-      detail: err instanceof Error ? err.message : "Facebook check failed.",
+      detail: fbResult?.error || "Could not validate Facebook Page token.",
+      fix: "Reconnect Facebook in Channels (or check META_APP_SECRET on Render).",
     });
   }
 
@@ -5029,21 +5075,19 @@ async function runSocialHealthAudit(): Promise<{
   }
 
   // 4. Windsor.ai (Threads, TikTok, Instagram, LinkedIn)
-  const windsorKey = process.env["WINDSOR_API_KEY"]?.trim();
   let windsorAccounts: WindsorAccount[] = [];
-  if (windsorKey) {
-    const fetched = await fetchWindsorAccounts(windsorKey, { forceRefresh: true });
-    windsorAccounts = fetched.accounts;
-    if (fetched.linkedError && !fetched.linkedOk) {
+  if (windsorKey && windsorResult) {
+    windsorAccounts = windsorResult.accounts;
+    if (windsorResult.linkedError && !windsorResult.linkedOk) {
       channels.push({
         channel: "Windsor.ai",
         ok: false,
         status: "Error",
-        detail: fetched.linkedError,
+        detail: windsorResult.linkedError,
         fix: "Check WINDSOR_API_KEY or visit onboard.windsor.ai.",
       });
     }
-  } else {
+  } else if (!windsorKey) {
     channels.push({
       channel: "Windsor.ai",
       ok: false,
@@ -5124,7 +5168,9 @@ async function runSocialHealthAudit(): Promise<{
   });
 
   const errors = channels.filter((c) => !c.ok);
-  return { checkedAt: new Date().toISOString(), channels, errors };
+  const result: SocialHealthAudit = { checkedAt: new Date().toISOString(), channels, errors };
+  socialHealthCache = { at: Date.now(), data: result };
+  return result;
 }
 
 function formatHealthReport(
@@ -5254,6 +5300,108 @@ async function fetchWebDevTrends(topic = "website development", forSpeech = fals
 let lastAlertedErrorKeys = new Set<string>();
 let healthMonitorBusy = false;
 
+const TELEGRAM_PREFS_FILE = path.join(__dirname, ".data", "telegram_prefs.json");
+let telegramCallAlertsEnabled = true;
+
+type RecentPublishEntry = {
+  platform: string;
+  at: string;
+  mediaType?: "photo" | "video";
+  caption?: string;
+};
+let recentPublishHistory: RecentPublishEntry[] = [];
+
+function saveTelegramPrefs() {
+  try {
+    const dir = path.dirname(TELEGRAM_PREFS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      TELEGRAM_PREFS_FILE,
+      JSON.stringify(
+        {
+          callAlertsEnabled: telegramCallAlertsEnabled,
+          lastAlertedErrorKeys: Array.from(lastAlertedErrorKeys),
+          recentPublishHistory: recentPublishHistory.slice(0, 12),
+        },
+        null,
+        2
+      ),
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+function loadTelegramPrefs() {
+  try {
+    if (!fs.existsSync(TELEGRAM_PREFS_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(TELEGRAM_PREFS_FILE, "utf8")) as {
+      callAlertsEnabled?: boolean;
+      lastAlertedErrorKeys?: unknown;
+      recentPublishHistory?: unknown;
+    };
+    if (typeof parsed.callAlertsEnabled === "boolean") {
+      telegramCallAlertsEnabled = parsed.callAlertsEnabled;
+    }
+    if (Array.isArray(parsed.lastAlertedErrorKeys)) {
+      lastAlertedErrorKeys = new Set(
+        parsed.lastAlertedErrorKeys.filter((x): x is string => typeof x === "string").slice(0, 30)
+      );
+    }
+    if (Array.isArray(parsed.recentPublishHistory)) {
+      recentPublishHistory = parsed.recentPublishHistory
+        .filter(
+          (x): x is RecentPublishEntry =>
+            Boolean(x && typeof x === "object" && typeof (x as RecentPublishEntry).platform === "string" && typeof (x as RecentPublishEntry).at === "string")
+        )
+        .slice(0, 12);
+    }
+  } catch {
+    // ignore corrupt prefs
+  }
+}
+
+function setTelegramCallAlerts(enabled: boolean) {
+  telegramCallAlertsEnabled = enabled;
+  saveTelegramPrefs();
+}
+
+loadTelegramPrefs();
+
+// Deduplicate identical media posts (same Telegram fileId + platform) within 5 minutes
+const recentPublishedMedia = new Map<string, number>();
+const MEDIA_DEDUPE_MS = 5 * 60_000;
+
+function isDuplicateMediaPublish(fileId: string | undefined, platform: string, allowRepost: boolean): boolean {
+  if (!fileId || allowRepost) return false;
+  const now = Date.now();
+  for (const [k, ts] of recentPublishedMedia.entries()) {
+    if (now - ts > MEDIA_DEDUPE_MS) recentPublishedMedia.delete(k);
+  }
+  const key = `${fileId}::${platform.toLowerCase()}`;
+  const prev = recentPublishedMedia.get(key);
+  return Boolean(prev && now - prev < MEDIA_DEDUPE_MS);
+}
+
+function recordMediaPublished(
+  fileId: string | undefined,
+  platform: string,
+  meta?: { mediaType?: "photo" | "video"; caption?: string }
+) {
+  if (fileId) {
+    recentPublishedMedia.set(`${fileId}::${platform.toLowerCase()}`, Date.now());
+  }
+  recentPublishHistory.unshift({
+    platform: platform.toLowerCase(),
+    at: new Date().toISOString(),
+    mediaType: meta?.mediaType,
+    caption: meta?.caption ? cleanText(meta.caption, 80) : undefined,
+  });
+  if (recentPublishHistory.length > 12) recentPublishHistory.length = 12;
+  saveTelegramPrefs();
+}
+
 async function runBackgroundHealthMonitor() {
   if (healthMonitorBusy) return;
   const appUrl = (process.env.APP_URL || "").trim();
@@ -5267,18 +5415,19 @@ async function runBackgroundHealthMonitor() {
     const currentKeys = new Set(audit.errors.map((e) => `${e.channel}::${e.status}`));
     const brandNew = audit.errors.filter((e) => !lastAlertedErrorKeys.has(`${e.channel}::${e.status}`));
     lastAlertedErrorKeys = currentKeys;
+    saveTelegramPrefs();
     if (brandNew.length > 0) {
-      const msg = [
-        "Social Media Alert from PulsePilot",
-        "",
-        ...brandNew.map((e) => `- ${e.channel}: ${e.detail}${e.fix ? ` (${e.fix})` : ""}`),
-      ].join("\n");
-      await telegramApi("sendMessage", { chat_id: ownerChat, text: msg.slice(0, 3900) }).catch(() => {});
-      recordTelegramEvent({
-        direction: "out",
-        sender: "PulsePilot Monitor",
-        text: `Alerted ${brandNew.length} channel issue(s)`,
-        status: "Health alert",
+      const msg = telegramCallAlertsEnabled
+        ? `Alert from PulsePilot. ${brandNew.length} social media issue found. ${brandNew.map((e) => `${e.channel}: ${e.detail}`).join(". ")}`
+        : [
+            "Social Media Alert:",
+            ...brandNew.map((e) => `- ${e.channel}: ${e.detail}${e.fix ? ` (${e.fix})` : ""}`),
+          ].join("\n");
+      await deliverTelegramReply({
+        chatId: ownerChat,
+        replyText: msg.slice(0, 3900),
+        voiceOnly: telegramCallAlertsEnabled,
+        eventStatus: "Health alert",
       });
     }
   } catch (err) {
@@ -5317,11 +5466,19 @@ function hasExplicitHoldOrEdit(raw: string): boolean {
 }
 
 function hasDirectPostInstruction(raw: string): boolean {
-  if (!raw.trim() || hasExplicitHoldOrEdit(raw)) return false;
-  return (
-    /\b(post|publish|upload|share|drop|go live|put this|put it|send this|send it|blast|push live|caption\s*:)\b/i.test(
-      raw
-    ) || extractPlatformsFromText(raw).length > 0
+  const trimmed = raw.trim();
+  if (!trimmed || hasExplicitHoldOrEdit(trimmed)) return false;
+  // Ignore casual chat & questions about posting instead of accidentally publishing them live
+  if (
+    /\b(i want to (?:make|do|create) a post|going to post|about to post|tell me (?:the )?(?:social media|platforms?|where) you posted|where did you post|what happened to|which platform|did you post|have you posted|is it posted|trending|how far)\b/i.test(
+      trimmed
+    )
+  ) {
+    return false;
+  }
+  if (/\bcaption\s*:/i.test(trimmed)) return true;
+  return /\b(post|publish|upload|share|drop|go live|put this|put it|send this|send it|blast|push live)\b/i.test(
+    trimmed
   );
 }
 
@@ -5431,6 +5588,12 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
     });
     return;
   }
+
+  // Show immediate "typing..." or "recording voice..." feedback in Telegram before slow work starts
+  void telegramApi("sendChatAction", {
+    chat_id: chatId,
+    action: incomingVoice ? "record_voice" : "typing",
+  }).catch(() => {});
 
   let voiceTranscript = "";
   if (incomingVoice) {
@@ -5579,7 +5742,34 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
       `Cloudflare Pages: ${status.cloudflare ? "Connected" : "Needs keys"}`,
       `Media Inbox: ${telegramMediaInbox.length} item(s)`,
       `Scheduled Queue: ${pendingCount} pending`,
+      `Voice Alerts (Calls): ${telegramCallAlertsEnabled ? "ON (/calloff to mute)" : "OFF (/callon to enable)"}`,
     ].join("\n");
+  } else if (!hasMedia && (lower === "/callon" || lower === "/calls on")) {
+    setTelegramCallAlerts(true);
+    reply = "Voice alerts turned ON. I will alert you with a Telegram voice note whenever something important happens.";
+  } else if (!hasMedia && (lower === "/calloff" || lower === "/calls off")) {
+    setTelegramCallAlerts(false);
+    reply = "Voice alerts turned OFF. Alerts will arrive as text only.";
+  } else if (hasMedia && !text.trim()) {
+    // CRITICAL: Never auto-publish a bare photo/video with no caption — wait for the user's instruction!
+    const savedItem: TelegramMediaItem = {
+      id: crypto.randomUUID(),
+      fileId: incomingPhoto?.file_id || incomingVideo?.file_id || "",
+      mediaType: incomingPhoto ? "photo" : "video",
+      caption: "",
+      parsedTitle: incomingPhoto ? "Telegram Photo" : "Telegram Video",
+      targetPlatforms: ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"],
+      intent: "ready",
+      editSettings: defaultEditSettings(),
+      status: "ready",
+      sender,
+      createdAt: new Date().toISOString(),
+    };
+    telegramMediaInbox.unshift(savedItem);
+    if (telegramMediaInbox.length > TELEGRAM_MEDIA_LIMIT) {
+      telegramMediaInbox.length = TELEGRAM_MEDIA_LIMIT;
+    }
+    reply = `${incomingPhoto ? "Photo" : "Video"} saved. Send the platforms and caption to post it.`;
   } else {
     const ai = getGeminiClient();
     const allPlatforms = ["instagram", "tiktok", "youtube", "x", "linkedin", "facebook", "threads"];
@@ -5591,6 +5781,12 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
     const inboxContext = latestItem
       ? `Latest Media Inbox item: type=${latestItem.mediaType}, title="${latestItem.parsedTitle}", caption="${latestItem.caption}", targetPlatforms=[${latestItem.targetPlatforms.join(", ")}], status=${latestItem.status}.`
       : "Latest Media Inbox item: none yet.";
+    const recentPublishContext = recentPublishHistory.length
+      ? `Recent published posts: ${recentPublishHistory
+          .slice(0, 6)
+          .map((p) => `${p.platform} (${p.at}${p.mediaType ? ` ${p.mediaType}` : ""})`)
+          .join(", ")}.`
+      : "Recent published posts: none recorded yet.";
 
     if (ai) {
       let parsed: {
@@ -5617,21 +5813,23 @@ async function processTelegramUpdate(update: TelegramUpdatePayload) {
             `Current UTC time: ${nowUtc}`,
             recentHistory ? `Recent conversation:\n${recentHistory}` : "",
             inboxContext,
+            recentPublishContext,
             `Latest incoming message (${hasMedia ? (incomingPhoto ? "includes a NEW PHOTO" : "includes a NEW VIDEO") : "text only"}): "${text || "Media uploaded with no text yet."}"`,
           ]
             .filter(Boolean)
             .join("\n\n"),
-          system_instruction: `You are PulsePilot, an AI social media manager and web development research assistant replying inside Telegram in natural, friendly English (matching the user's language if they write in another language).
-${incomingVoice ? "VOICE NOTE MODE: The user sent a voice note, so your reply will be spoken aloud as a voice note with NO text. Write naturally in plain, warm spoken sentences with zero markdown, zero bullet points, and zero URLs." : ""}
+          system_instruction: `You are PulsePilot, a direct, concise AI social media manager and web dev assistant in Telegram.
+${incomingVoice ? "VOICE NOTE MODE: Reply in 1–3 natural spoken sentences. Zero markdown, zero bullets, zero URLs." : "STRICT BREVITY: Keep every reply to 1–2 short, direct sentences. NO greetings like 'Hey!' or 'How far!', NO filler, NO hype."}
 Rules:
-1. DIRECT PUBLISHING (NO WEBSITE APPROVAL): Whenever the user sends a photo, video, OR text write-up with an instruction to post it, classify intent as "post_all", "post_platforms", or "publish_latest".
-2. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x".
-3. Preserve the user's requested caption faithfully in "caption".
-4. SCHEDULING & REMINDERS: If the user specifies a future date or time (e.g. "in the next 30 mins", "in 30 minutes", "tomorrow at 6pm", "in 2 hours"), calculate the exact future UTC ISO 8601 timestamp relative to Current UTC time and put it in "scheduledFor". If no future time is requested, set "scheduledFor" to "".
-5. SOCIAL ERRORS: Use "check_errors" whenever the user asks about errors, what is broken, what is connected, channel health, or why a social account isn't working (works both right now AND scheduled for later!).
-6. WEB DEV TRENDS: Use "webdev_trends" whenever the user asks what is trending in web development / website development, latest frameworks, AI coding tools, or what developers are building (works both right now AND scheduled for later!).
-7. Use "edit_image" ONLY if they explicitly ask to edit lighting/crop/filter/overlay without posting right now. Use "remind" for reminders without media. Use "chat" only for general conversation.
-8. CRITICAL HONESTY RULE: NEVER claim or imply that a post was already published or live — our server runs the real API calls right after your reply.`,
+1. You CAN send real voice notes — NEVER claim you cannot send audio/voice notes. When asked for voice, reply concisely and the server delivers it as a voice note.
+2. TELEGRAM CALLS: Telegram bots cannot place ringing VoIP calls; voice-note alerts (/callon) are supported.
+3. DO NOT classify casual chat (like "I want to make a post", "how far", "tell me where you posted") as a posting intent — use "chat" or "check_errors".
+4. Use "post_all", "post_platforms", or "publish_latest" ONLY when the user explicitly commands to post/publish/upload actual content or the latest uploaded media.
+5. Use lowercase platform IDs only: instagram, tiktok, youtube, x, linkedin, facebook, threads. Treat "twitter" as "x".
+6. Preserve the user's caption faithfully in "caption" (strip command words only).
+7. SCHEDULING: If a future time is given ("in 30 mins", "tomorrow at 6pm"), output exact future UTC ISO 8601 in "scheduledFor", else "".
+8. Use "check_errors" for errors/status/connected channels. Use "webdev_trends" for web dev trends/projects. Use "edit_image" for edits without posting. Use "remind" for reminders.
+9. NEVER claim a post is already live — the server posts after your reply and sends the real receipt.`,
           generation_config: { thinking_level: "minimal" },
           store: false,
           response_format: {
@@ -5748,28 +5946,36 @@ Rules:
             ].join("\n")
           );
         } else if (wantsPost) {
+          const allowRepost = /\b(repost|post again|send again)\b/i.test(text);
           const results: PublishResult[] = [];
           for (const platform of item.targetPlatforms.slice(0, 7)) {
-            results.push(
-              await publishToPlatform({
-                platform,
-                caption: effectiveCaption,
-                fileId: item.fileId,
+            if (isDuplicateMediaPublish(item.fileId, platform, allowRepost)) {
+              results.push({ platform, published: false, note: "Skipped duplicate (already sent recently)." });
+              continue;
+            }
+            const res = await publishToPlatform({
+              platform,
+              caption: effectiveCaption,
+              fileId: item.fileId,
+              mediaType: item.mediaType,
+            });
+            if (res.published) {
+              recordMediaPublished(item.fileId, platform, {
                 mediaType: item.mediaType,
-              })
-            );
+                caption: effectiveCaption,
+              });
+            }
+            results.push(res);
           }
           if (results.some((r) => r.published)) {
             item.status = "published";
           }
-          publishReceiptBlocks.push(
-            formatTelegramPublishFeedback({
-              mediaType: item.mediaType,
-              title: item.parsedTitle,
-              caption: effectiveCaption,
-              results,
-            })
-          );
+          overrideReply = formatTelegramPublishFeedback({
+            mediaType: item.mediaType,
+            title: item.parsedTitle,
+            caption: effectiveCaption,
+            results,
+          });
         }
       } else if (parsed.intent === "check_errors") {
         if (scheduledIso) {
@@ -5886,28 +6092,36 @@ Rules:
               ].join("\n")
             );
           } else {
+            const allowRepost = /\b(repost|post again|send again)\b/i.test(text);
             const results: PublishResult[] = [];
             for (const platform of chosenPlatforms) {
-              results.push(
-                await publishToPlatform({
-                  platform,
-                  caption: finalCaption,
-                  fileId: latestItem.fileId,
+              if (isDuplicateMediaPublish(latestItem.fileId, platform, allowRepost)) {
+                results.push({ platform, published: false, note: "Skipped duplicate (already sent recently)." });
+                continue;
+              }
+              const res = await publishToPlatform({
+                platform,
+                caption: finalCaption,
+                fileId: latestItem.fileId,
+                mediaType: latestItem.mediaType,
+              });
+              if (res.published) {
+                recordMediaPublished(latestItem.fileId, platform, {
                   mediaType: latestItem.mediaType,
-                })
-              );
+                  caption: finalCaption,
+                });
+              }
+              results.push(res);
             }
             if (results.some((r) => r.published)) {
               latestItem.status = "published";
             }
-            publishReceiptBlocks.push(
-              formatTelegramPublishFeedback({
-                mediaType: latestItem.mediaType,
-                title: latestItem.parsedTitle,
-                caption: finalCaption,
-                results,
-              })
-            );
+            overrideReply = formatTelegramPublishFeedback({
+              mediaType: latestItem.mediaType,
+              title: latestItem.parsedTitle,
+              caption: finalCaption,
+              results,
+            });
           }
         }
       } else if (
@@ -5982,29 +6196,37 @@ Rules:
               ].join("\n")
             );
           } else {
+            const allowRepost = /\b(repost|post again|send again)\b/i.test(text);
             const results: PublishResult[] = [];
             for (const platform of chosenPlatforms) {
-              results.push(
-                await publishToPlatform({
-                  platform,
-                  caption: cleanedCaption,
-                  fileId: chosenFileId,
-                  mediaUrl: extractedMediaUrl,
+              if (chosenFileId && isDuplicateMediaPublish(chosenFileId, platform, allowRepost)) {
+                results.push({ platform, published: false, note: "Skipped duplicate (already sent recently)." });
+                continue;
+              }
+              const res = await publishToPlatform({
+                platform,
+                caption: cleanedCaption,
+                fileId: chosenFileId,
+                mediaUrl: extractedMediaUrl,
+                mediaType: chosenMediaType,
+              });
+              if (res.published) {
+                recordMediaPublished(chosenFileId, platform, {
                   mediaType: chosenMediaType,
-                })
-              );
+                  caption: cleanedCaption,
+                });
+              }
+              results.push(res);
             }
             if (refersToLastMedia && latestItem && results.some((r) => r.published)) {
               latestItem.status = "published";
             }
-            publishReceiptBlocks.push(
-              formatTelegramPublishFeedback({
-                mediaType: chosenMediaType,
-                title: parsed.title,
-                caption: cleanedCaption,
-                results,
-              })
-            );
+            overrideReply = formatTelegramPublishFeedback({
+              mediaType: chosenMediaType,
+              title: parsed.title,
+              caption: cleanedCaption,
+              results,
+            });
           }
         }
       }
@@ -6644,7 +6866,7 @@ app.get("/api/telegram/media/:fileId", async (req, res) => {
   }
 });
 
-app.post("/api/telegram/webhook", async (req, res) => {
+app.post("/api/telegram/webhook", (req, res) => {
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
   if (expectedSecret) {
     const supplied = req.get("x-telegram-bot-api-secret-token") || "";
@@ -6653,13 +6875,14 @@ app.post("/api/telegram/webhook", async (req, res) => {
     }
   }
 
-  try {
-    await processTelegramUpdate(req.body as TelegramUpdatePayload);
-  } catch (err) {
-    console.error("[/api/telegram/webhook]", err);
-  }
-
+  // Acknowledge immediately so Telegram never times out ("Read timeout expired") and retries duplicate posts!
+  const update = req.body as TelegramUpdatePayload;
   res.json({ ok: true });
+  setImmediate(() => {
+    void processTelegramUpdate(update).catch((err) => {
+      console.error("[/api/telegram/webhook]", err);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -7149,9 +7372,10 @@ app.post("/api/social/publish-all", async (req, res) => {
   res.json({ ok: true, results });
 });
 
-app.get("/api/social/health", async (_req, res) => {
+app.get("/api/social/health", async (req, res) => {
   try {
-    const audit = await runSocialHealthAudit();
+    const forceRefresh = req.query["refresh"] === "1" || req.query["refresh"] === "true";
+    const audit = await runSocialHealthAudit({ forceRefresh });
     res.json({ ok: true, ...audit });
   } catch (err) {
     res.status(500).json({
